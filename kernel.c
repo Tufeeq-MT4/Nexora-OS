@@ -15,7 +15,7 @@ typedef int            s32;
 #define NEXORA_PASSWORD  "11223344"
 #define USER_NAME        "Nexora User"
 #define TZ_OFFSET_MIN    0          /* e.g. Pakistan = +300 if the PC clock is in UTC */
-#define TEAL_COLOR       0x00363D   /* aqua dark */
+#define TEAL_COLOR       0x001A20   /* very dark cyan (startup screen) */
 
 /* ======================================================================
  *  PLATFORM LAYER  (real hardware  /  host simulator for testing)
@@ -32,14 +32,19 @@ static int pf_ok, pf_vis;                          /* hardware page flip (QEMU s
 static u32 *TMP;                                   /* off-screen buffer for smooth transitions */
 static int glass_lvl = 2, show_w = 1, clock24;      /* taskbar controls */
 static const u8 GLA[5] = { 90, 120, 150, 190, 225 };  /* glass opacity levels */
-static int cur_level = 2;                          /* cursor size 0..4 (Settings) */
+static int show_names = 1, autolock_lvl, reset_armed, wp_ver = 1;
+static u32 last_input, disk_mb, wpw = 800, wph = 450;
+static char wpn[8][20];
+static const u8 ALK[5] = { 0, 1, 5, 10, 30 };             /* auto-lock minutes */
+static u32 pf_redraw;                              /* last partial redraw time in ms (F3 overlay) */
+static int cur_level = 3;                          /* cursor size 0..4 (Settings) */
 static int accent, anim_lvl = 2, accel_on = 1, set_tab, set_edit, edn, save_state;
 static const char *set_msg = "";
 static char uname[24] = "Nexora User", upass[24] = "11223344", edbuf[24];
 static const u32 ACC1[6] = { 0x2FD8D0, 0x4C8DFF, 0xA970FF, 0xFF5FA2, 0x5BE08A, 0xFFA23A };   /* accent colours */
 static const u32 ACC2[6] = { 0x4FE3DC, 0x7FB0FF, 0xC9A4FF, 0xFF9CC6, 0x8CF0B0, 0xFFC46B };   /* matching glass edges */
 static const u8  ANM[4]  = { 0, 60, 100, 160 };                                             /* animation speed: off / fast / normal / slow (%) */
-static int mspeed = 2;                             /* mouse speed level 0..4 */
+static int mspeed = 3;                             /* mouse speed level 0..4 */
 static const u8 MSP[5] = { 2, 3, 4, 6, 8 };        /* speed multiplier x2: 1x 1.5x 2x 3x 4x */
 
 /* ---- mouse state (shared) ---- */
@@ -86,6 +91,7 @@ static u8  mpk[3];
   static int  ata_read(u32 lba, u32 n, u8 *dst) { return host_ata(lba, n, dst); }
   extern int host_ata_write(unsigned lba, const unsigned char *src);
   static int  ata_write(u32 lba, const u8 *src) { return host_ata_write(lba, src); }
+  static u32  ata_identify_mb(void)   { return 128; }
   static void plat_blit_page(const u32 *s, int p) { (void)s; (void)p; }
   static void plat_flip(int p)        { (void)p; }
   static u32 *plat_page(int p)        { (void)p; return 0; }
@@ -259,6 +265,18 @@ static u8  mpk[3];
       return (inb(0x1F7) & 0x21) ? -1 : 0;
   }
 
+  static u32 ata_identify_mb(void) {                  /* disk size from the drive itself */
+      u16 id[256]; u16 *p = id; u32 words = 256; int g;
+      g = 1000000; while ((inb(0x1F7) & 0x80) && --g) { }
+      if (!g || inb(0x1F7) == 0xFF) return 0;
+      outb(0x1F6, 0xE0); outb(0x1F7, 0xEC);
+      inb(0x3F6); inb(0x3F6); inb(0x3F6); inb(0x3F6);
+      g = 1000000; while ((inb(0x1F7) & 0x80) && --g) { }
+      if (!g || !(inb(0x1F7) & 0x08)) return 0;
+      __asm__ volatile("rep insw" : "+D"(p), "+c"(words) : "d"((u16)0x1F0) : "memory");
+      return (((u32)id[61] << 16) | id[60]) / 2048u;
+  }
+
   static void plat_init(void) {
       struct bootinfo *b = (struct bootinfo *)0x5800;
       W = (int)b->width; H = (int)b->height;
@@ -342,11 +360,15 @@ static inline void px_blend(int x, int y, u32 col, u32 a) {
 }
 static void fill_rect(int x, int y, int w, int h, u32 c, u32 a) {
     int x1 = x + w, y1 = y + h, i, j;
+    u32 crb, cg, ia;
     if (x < 0) x = 0; if (y < 0) y = 0; if (x1 > W) x1 = W; if (y1 > H) y1 = H;
+    if (!a || x1 <= x || y1 <= y) return;
+    if (a > 256) a = 256;
+    ia = 256 - a; crb = (c & 0xFF00FF) * a; cg = (c & 0x00FF00) * a;
     for (j = y; j < y1; j++) {
         u32 *p = cv + j * W;
         if (a >= 256) for (i = x; i < x1; i++) p[i] = c;
-        else          for (i = x; i < x1; i++) p[i] = mix(p[i], c, a);
+        else for (i = x; i < x1; i++) { u32 q = p[i]; p[i] = ((((q & 0xFF00FF) * ia + crb) >> 8) & 0xFF00FF) | ((((q & 0x00FF00) * ia + cg) >> 8) & 0x00FF00); }
     }
 }
 static inline u32 cov4(s32 dx4, s32 dy4, s32 r4) {    /* 0..256 anti-aliased coverage */
@@ -358,23 +380,32 @@ static inline u32 cov4(s32 dx4, s32 dy4, s32 r4) {    /* 0..256 anti-aliased cov
 }
 static void rrect(int x, int y, int w, int h, int r, u32 col, u32 a) {
     int i, j;
+    u32 crb, cg, ia;
+    if (!a || w <= 0 || h <= 0) return;
+    if (a > 256) a = 256;
     if (r > w / 2) r = w / 2;
     if (r > h / 2) r = h / 2;
+    ia = 256 - a; crb = (col & 0xFF00FF) * a; cg = (col & 0x00FF00) * a;
     for (j = 0; j < h; j++) {
-        int py = y + j, cornerRow = 0; s32 dy4 = 0;
+        int py = y + j, cornerRow = 0, x0, x1; s32 dy4 = 0; u32 *p;
         if ((unsigned)py >= (unsigned)H) continue;
         if (j < r)          { dy4 = (r - j) * 4 - 2;       cornerRow = 1; }
         else if (j >= h - r){ dy4 = (j - (h - r)) * 4 + 2; cornerRow = 1; }
-        for (i = 0; i < w; i++) {
-            int px = x + i; u32 aa = a;
-            if ((unsigned)px >= (unsigned)W) continue;
-            if (cornerRow && (i < r || i >= w - r)) {
-                s32 dx4 = (i < r) ? (r - i) * 4 - 2 : (i - (w - r)) * 4 + 2;
-                u32 cc = cov4(dx4, dy4, r * 4);
+        x0 = x + (cornerRow ? r : 0); x1 = x + (cornerRow ? w - r : w);      /* straight middle part: fast span */
+        if (x0 < 0) x0 = 0; if (x1 > W) x1 = W;
+        p = cv + py * W;
+        if (a >= 256) for (i = x0; i < x1; i++) p[i] = col;
+        else for (i = x0; i < x1; i++) { u32 q = p[i]; p[i] = ((((q & 0xFF00FF) * ia + crb) >> 8) & 0xFF00FF) | ((((q & 0x00FF00) * ia + cg) >> 8) & 0x00FF00); }
+        if (cornerRow) {                                                      /* only the round corners need anti-aliasing */
+            for (i = 0; i < w; i++) {
+                s32 dx4; u32 cc;
+                if (i == r && w - 2 * r > 0) { i = w - r - 1; continue; }    /* skip the straight middle */
+                if (i >= r && i < w - r) continue;
+                dx4 = (i < r) ? (r - i) * 4 - 2 : (i - (w - r)) * 4 + 2;
+                cc = cov4(dx4, dy4, r * 4);
                 if (!cc) continue;
-                aa = (a * cc) >> 8;
+                px_blend(x + i, py, col, (a * cc) >> 8);
             }
-            px_blend(px, py, col, aa);
         }
     }
 }
@@ -507,7 +538,7 @@ static void crossfade_dip(u32 ms) {                  /* SCR (old) -> blank scree
         present_dip(SCR, t);
         frame_wait(f0, 16);
     }
-    present_dip(SCR, 256); plat_wait(70);            /* 2) a moment of blank screen */
+    present_dip(SCR, 256); plat_wait(20);            /* 2) a moment of blank screen */
     t0 = ms_now();
     while ((e = ms_now() - t0) < mb) {               /* 3) new screen opens out of the blank */
         u32 f0 = ms_now(), u = 256 - e * 256 / mb;
@@ -780,6 +811,7 @@ static void build_wall_night_part(u32 *dst, int y0, int y1) {
 /* ======================================================================
  *  photo wallpapers: read from the disk image (walls.bin at sector 4096)
  * ====================================================================== */
+static int bw_dune, bw_night, bw_disk, bw_need;      /* lazy wallpaper build: rows done; bw_need 0 night, 1 desert, 2 none (photo) */
 #define WP_LBA 4096
 #define WP_W 800
 #define WP_H 450
@@ -790,32 +822,64 @@ static void thumb_from(u32 *dst, const u32 *src) {
     int x, y;
     for (y = 0; y < TH_; y++) for (x = 0; x < TW_; x++) dst[y * TW_ + x] = src[(y * H / TH_ + H / (2 * TH_)) * W + x * W / TW_ + W / (2 * TW_)];
 }
+static void dune_step(int n) {                      /* build n more rows of the desert wallpaper */
+    if (bw_dune >= H) return;
+    if (n > H - bw_dune) n = H - bw_dune;
+    build_wall_part(bw_dune, bw_dune + n); bw_dune += n;
+    if (bw_dune >= H) thumb_from(THUMBS + TW_ * TH_, WALL_D);
+}
+static void night_step(int n) {                     /* same for the night-city wallpaper */
+    if (bw_night >= H) return;
+    if (n > H - bw_night) n = H - bw_night;
+    build_wall_night_part(WALL_N, bw_night, bw_night + n); bw_night += n;
+    if (bw_night >= H) thumb_from(THUMBS, WALL_N);
+}
+static void dune_finish(void)  { while (bw_dune < H)  dune_step(64); }
+static void night_finish(void) { while (bw_night < H) night_step(64); }
+static void idle_build(int n) {                     /* spare time: build the wallpaper that is not needed yet */
+    if (bw_disk < 2) return;
+    if (bw_night < H) night_step(n); else if (bw_dune < H) dune_step(n);
+}
+static const char *wp_name(int i) { return (i >= 2 && wp_ver == 2) ? wpn[i - 2] : WPN[i]; }
 static void wp_init(void) {                         /* find the wallpaper pack and load the previews */
-    u8 *raw = (u8 *)TMP; int i, k;
-    thumb_from(THUMBS, WALL_N); thumb_from(THUMBS + TW_ * TH_, WALL_D);
+    u8 *raw = (u8 *)TMP; int i, k, j;
+    disk_mb = ata_identify_mb();
     nwp = 0;
     if (ata_read(WP_LBA, 1, raw) == 0 && raw[0] == 'N' && raw[1] == 'X' && raw[2] == 'W' && raw[3] == 'P') {
-        nwp = raw[4]; if (nwp > 7) nwp = 7;
+        nwp = raw[4]; if (nwp > 8) nwp = 8;
+        wp_ver = (raw[5] == 2) ? 2 : 1; wpw = wp_ver == 2 ? 1920 : 800; wph = wp_ver == 2 ? 1080 : 450;
+        if (wp_ver == 1 && nwp > 7) nwp = 7;
+        for (i = 0; i < 8; i++) {                    /* names written by make_walls.py */
+            for (j = 0; j < 19 && raw[16 + i * 20 + j] >= 32 && raw[16 + i * 20 + j] < 127; j++) wpn[i][j] = (char)raw[16 + i * 20 + j];
+            wpn[i][j] = 0;
+            if (!j) { wpn[i][0] = 'W'; wpn[i][1] = 'a'; wpn[i][2] = 'l'; wpn[i][3] = 'l'; wpn[i][4] = (char)('1' + i); wpn[i][5] = 0; }
+        }
         for (i = 0; i < nwp; i++) {
             if (ata_read(WP_LBA + 1 + (u32)i * 64, 54, raw)) { nwp = i; break; }
             for (k = 0; k < TW_ * TH_; k++) THUMBS[(2 + i) * TW_ * TH_ + k] = ((u32)raw[k * 3] << 16) | ((u32)raw[k * 3 + 1] << 8) | raw[k * 3 + 2];
         }
     }
 }
-static void wp_load_photo(int p) {                  /* disk -> smooth upscale to the screen size */
-    static int xi[2048], yi_; static u8 xf[2048];
-    u8 *raw = (u8 *)TMP; u32 sx = ((u32)WP_W << 16) / (u32)W, sy = ((u32)WP_H << 16) / (u32)H; int x, y;
-    if (ata_read(WP_LBA + 1 + 8 * 64 + (u32)p * 2112, 2110, raw)) return;
+static void wp_load_photo(int p) {                  /* disk -> screen size (v2 packs are already 1920x1080 = no blur) */
+    static int xi[2048]; static u8 xf[2048];
+    u8 *raw = (u8 *)TMP; int x, y, yi_;
+    u32 secs = wp_ver == 2 ? 12150u : 2110u, stride = wp_ver == 2 ? 12150u : 2112u;
+    u32 sx = (wpw << 16) / (u32)W, sy = (wph << 16) / (u32)H;
+    if (ata_read(WP_LBA + 1 + 8 * 64 + (u32)p * stride, secs, raw)) return;
+    if (wpw == (u32)W && wph == (u32)H) {            /* exact size: straight copy */
+        for (y = 0; y < H; y++) { const u8 *r = raw + (u32)y * wpw * 3; u32 *row = WALL_P + (u32)y * (u32)W; for (x = 0; x < W; x++) row[x] = ((u32)r[x * 3] << 16) | ((u32)r[x * 3 + 1] << 8) | r[x * 3 + 2]; }
+        return;
+    }
     for (x = 0; x < W; x++) {
         u32 u = (u32)x * sx + (sx >> 1); u = u >= 0x8000 ? u - 0x8000 : 0;
         xi[x] = (int)(u >> 16); xf[x] = (u8)((u >> 8) & 255);
-        if (xi[x] > WP_W - 2) { xi[x] = WP_W - 2; xf[x] = 255; }
+        if (xi[x] > (int)wpw - 2) { xi[x] = (int)wpw - 2; xf[x] = 255; }
     }
     for (y = 0; y < H; y++) {
         u32 v = (u32)y * sy + (sy >> 1), fy; const u8 *r0, *r1; u32 *row = WALL_P + (u32)y * (u32)W;
         v = v >= 0x8000 ? v - 0x8000 : 0; yi_ = (int)(v >> 16); fy = (v >> 8) & 255;
-        if (yi_ > WP_H - 2) { yi_ = WP_H - 2; fy = 255; }
-        r0 = raw + (u32)yi_ * WP_W * 3; r1 = r0 + WP_W * 3;
+        if (yi_ > (int)wph - 2) { yi_ = (int)wph - 2; fy = 255; }
+        r0 = raw + (u32)yi_ * wpw * 3; r1 = r0 + wpw * 3;
         for (x = 0; x < W; x++) {
             int i0 = xi[x] * 3; u32 fx = xf[x], c, out = 0;
             for (c = 0; c < 3; c++) {
@@ -828,6 +892,7 @@ static void wp_load_photo(int p) {                  /* disk -> smooth upscale to
 }
 static u32 *wp_wall(void) { return wp_choice >= 2 ? WALL_P : (wp_choice ? WALL_D : WALL_N); }
 static void wp_select(int i) {
+    if (i == 0) night_finish(); else if (i == 1) dune_finish();
     if (i >= 2) { if (i - 2 >= nwp) return; wp_load_photo(i - 2); }
     wp_choice = i; WALL = wp_wall();
 }
@@ -949,6 +1014,7 @@ static int key_char(void) {
                 case 0x4B: return '4'; case 0x4C: return '5'; case 0x4D: return '6';
                 case 0x4F: return '1'; case 0x50: return '2'; case 0x51: return '3';
                 case 0x52: return '0';
+                case 0x3D: return 0x103;               /* F3 = performance overlay */
             }
         }
         if (sc < (int)sizeof(SC_NORM) - 1) {
@@ -978,7 +1044,7 @@ static void settings_save(void) {
     for (i = 0; i < 512; i++) sb[i] = 0;
     sb[0] = 'N'; sb[1] = 'X'; sb[2] = 'S'; sb[3] = 'T';
     sb[4] = (u8)wp_choice; sb[5] = (u8)mspeed; sb[6] = (u8)glass_lvl; sb[7] = (u8)show_w; sb[8] = (u8)clock24; sb[9] = (u8)cur_level;
-    sb[10] = (u8)accent; sb[11] = (u8)anim_lvl; sb[12] = (u8)accel_on;
+    sb[10] = (u8)accent; sb[11] = (u8)anim_lvl; sb[12] = (u8)accel_on; sb[13] = (u8)show_names; sb[14] = (u8)autolock_lvl;
     for (i = 0; i < 23 && uname[i]; i++) sb[16 + i] = (u8)uname[i];
     for (i = 0; i < 23 && upass[i]; i++) sb[40 + i] = (u8)upass[i];
     save_state = -1;
@@ -997,33 +1063,33 @@ static void settings_load(void) {
     if (sb[10] <= 5) accent = sb[10];
     if (sb[11] <= 3) anim_lvl = sb[11];
     accel_on = sb[12] ? 1 : 0;
+    show_names = sb[13] ? 1 : 0; if (sb[14] <= 4) autolock_lvl = sb[14];
     for (n = 0; n < 23 && sb[16 + n] >= 32 && sb[16 + n] < 127; n++) { }
     if (n > 0) { for (i = 0; i < n; i++) uname[i] = (char)sb[16 + i]; uname[n] = 0; }
     for (n = 0; n < 23 && sb[40 + n] >= 32 && sb[40 + n] < 127; n++) { }
     if (n >= 4) { for (i = 0; i < n; i++) upass[i] = (char)sb[40 + i]; upass[n] = 0; }
     save_state = 1;
-    if (sb[4] == 1) { wp_choice = 1; WALL = WALL_D; }
-    else if (sb[4] >= 2 && sb[4] - 2 < nwp) { wp_load_photo(sb[4] - 2); wp_choice = sb[4]; WALL = WALL_P; }
+    if (sb[4] == 1) { wp_choice = 1; WALL = WALL_D; bw_need = 1; }
+    else if (sb[4] >= 2 && sb[4] - 2 < nwp) { wp_load_photo(sb[4] - 2); wp_choice = sb[4]; WALL = WALL_P; bw_need = 2; }
 }
 
 /* ---- start-up work, done in small slices while the logo / loading bar is on screen ---- */
-static int bw_dune, bw_night, bw_disk;
 static int boot_work(u32 budget_ms) {                /* returns 1 when everything is ready */
     u32 t0 = ms_now();
     do {
-        if (bw_dune < H)       { int n = H - bw_dune < 8 ? H - bw_dune : 8; build_wall_part(bw_dune, bw_dune + n); bw_dune += n; }
-        else if (bw_night < H) { int n = H - bw_night < 8 ? H - bw_night : 8; build_wall_night_part(WALL_N, bw_night, bw_night + n); bw_night += n; }
-        else if (bw_disk == 0) { wp_init(); bw_disk = 1; }
-        else if (bw_disk == 1) { settings_load(); bw_disk = 2; }
+        if (bw_disk == 0)      { wp_init(); bw_disk = 1; }
+        else if (bw_disk == 1) { settings_load(); bw_disk = 2; }                 /* also decides which wallpaper is needed now */
+        else if (bw_need == 0 && bw_night < H) night_step(8);
+        else if (bw_need == 1 && bw_dune < H)  dune_step(8);
         else return 1;
     } while (ms_now() - t0 < budget_ms);
-    return bw_dune >= H && bw_night >= H && bw_disk >= 2;
+    return bw_disk >= 2 && (bw_need == 2 || (bw_need == 0 && bw_night >= H) || (bw_need == 1 && bw_dune >= H));
 }
 static u32 boot_progress(void) {                     /* 0..1000 */
-    u32 p = (u32)(bw_dune + bw_night) * 900u / (2u * (u32)H);
-    return p + (bw_disk >= 2 ? 100u : bw_disk ? 50u : 0u);
+    if (bw_disk < 2) return bw_disk ? 50u : 0u;
+    if (bw_need == 2) return 1000u;
+    return 100u + (u32)(bw_need ? bw_dune : bw_night) * 900u / (u32)H;
 }
-
 static void boot_sequence(void) {
     int dh = H * 46 / 100, dw, top, bar_w, bar_x, bar_y, lx, ly;
     u32 t0, e;
@@ -1037,20 +1103,20 @@ static void boot_sequence(void) {
     /* 1) aqua-dark screen for half a second (the wallpapers already start building) */
     cv = BACK; fill_rect(0, 0, W, H, TEAL_COLOR, 256); present(0, 0, W, H);
     t0 = ms_now(); SNAP("01_teal");
-    while (ms_now() - t0 < 500) { if (boot_work(8)) plat_wait(8); }
+    while (ms_now() - t0 < 150) { if (boot_work(8)) plat_wait(8); }
 
     /* 2) blank, then the dark splash background opens */
     memcpy(SCR, BACK, (unsigned)W * H * 4);
     splash_bg_rect(0, 0, W, H);
     SNAP("02_before_fade");
-    crossfade_dip(500);
+    crossfade_dip(260);
 
     /* 3) logo fades in */
     t0 = ms_now();
-    while ((e = ms_now() - t0) < 600) {
-        u32 f0 = ms_now(), a = e * 256 / 600;
+    while ((e = ms_now() - t0) < 300) {
+        u32 f0 = ms_now(), a = e * 256 / 300;
         a = (a * a) >> 8;                                    /* ease-in */
-        boot_work(6);
+        boot_work(10);
         splash_bg_rect(lx - 4, ly - 4, dw + 8, dh + 8);
         draw_logo(lx, ly, dw, dh, a);
         present(lx - 4, ly - 4, dw + 8, dh + 8);
@@ -1065,9 +1131,9 @@ static void boot_sequence(void) {
     for (;;) {
         u32 f0 = ms_now(), p, pt, pw;
         char pct[8];
-        boot_work(10);
-        e = f0 - t0; if (e > 1200) e = 1200;
-        pt = e * 1000 / 1200; pw = boot_progress();
+        boot_work(14);
+        e = f0 - t0; if (e > 500) e = 500;
+        pt = e * 1000 / 500; pw = boot_progress();
         p = pt < pw ? pt : pw;
         splash_bg_rect(bar_x - 10, bar_y - 20, bar_w + 20, 120);
         rrect(bar_x, bar_y, bar_w, 8, 4, 0x2B2F38, 256);
@@ -1087,7 +1153,7 @@ static void boot_sequence(void) {
         if (p >= 1000) break;
         frame_wait(f0, 16);
     }
-    plat_wait(120);
+    plat_wait(30);
 }
 
 /* ======================================================================
@@ -1144,6 +1210,17 @@ static void cpu_brand(char *out) {
         __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
         memcpy(out, &b, 4); memcpy(out + 4, &d, 4); memcpy(out + 8, &c, 4); out[12] = 0;
     }
+#endif
+}
+static void hyper_sig(char *out) {                   /* CPUID hypervisor name: KVMKVMKVM = fast, TCGTCGTCGTCG = slow software mode */
+#ifdef HOST
+    out[0] = 'H'; out[1] = 'O'; out[2] = 'S'; out[3] = 'T'; out[4] = 0;
+#else
+    u32 a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    if (!(c & 0x80000000u)) { out[0] = 'n'; out[1] = 'o'; out[2] = 'n'; out[3] = 'e'; out[4] = 0; return; }
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x40000000), "c"(0));
+    memcpy(out, &b, 4); memcpy(out + 4, &c, 4); memcpy(out + 8, &d, 4); out[12] = 0;
 #endif
 }
 static void text_fit(const u8 *f, int x, int yb, const char *s, int maxw, u32 col, u32 a) {
@@ -1280,6 +1357,7 @@ static void lock_screen(void) {
     for (;;) {                                              /* step 1: wait for Enter */
         int c; mouse_drain(); c = key_char();
         if (c == 10 || mclick) break;
+        idle_build(4);
         if (ms_now() - tc > 400) {
             struct tm_ t; tc = ms_now(); rtc_time(&t);
             if (lastm >= 0 && t.m != lastm) redraw_clock();
@@ -1295,6 +1373,7 @@ static void lock_screen(void) {
     for (;;) {
         int c; mouse_drain(); c = key_char();
         mclick = 0;
+        idle_build(4);
         if (c == 8 && n > 0) { n--; draw_login(0, n, 0); present(rx, ry, rw, rh); }
         else if (c == 27)    { n = 0; draw_login(0, n, 0); present(rx, ry, rw, rh); }
         else if (c >= 32 && c < 127 && n < 20) {
@@ -1507,7 +1586,7 @@ static void draw_taskbar(void) {
         tb_icon(i, &cx, &cy);
         if (hov_tb == i) rrect(cx - 44, py + 6, 88, 84, 16, 0xFFFFFF, 28);
         app_icon(i, cx, cy, 26);
-        text_c(F_UI, cx, py + 86, APPS[i], 0xFFFFFF, 235);
+        if (show_names) text_c(F_UI, cx, py + 86, APPS[i], 0xFFFFFF, 235);
         if (open_app == i) rrect(cx - 10, py + 2, 20, 3, 1, ui_acc, 256);
     }
     /* toggle switches */
@@ -1668,10 +1747,76 @@ static void app_explorer(void) {
 }
 static void dyn_redraw(void);
 static void refresh_all(void);
-/* ---- settings: 3 tabs (Display / Mouse / System), geometry is relative to the window ---- */
+/* ---- power, time ---- */
+static void power_screen(const char *msg) {
+    memcpy(SCR, BACK, (unsigned)W * H * 4);
+    cv = BACK; fill_rect(0, 0, W, H, 0x000000, 256);
+    text_c(F_BIG, W / 2, H / 2 + 12, msg, 0xFFFFFF, 240);
+    crossfade(400);
+}
+static void power_restart(void) {
+    if (st_dirty) { st_dirty = 0; settings_save(); }
+    power_screen("Restarting...");
+#ifndef HOST
+    { int g; for (g = 0; g < 100000 && (inb(0x64) & 2); g++) { } outb(0x64, 0xFE); }     /* keyboard controller reset */
+    for (;;) __asm__ volatile("hlt");
+#else
+    for (;;) plat_wait(100);
+#endif
+}
+static void power_off(void) {
+    if (st_dirty) { st_dirty = 0; settings_save(); }
+    power_screen("Shutting down...");
+#ifndef HOST
+    outw(0x604, 0x2000); outw(0xB004, 0x2000); outw(0x4004, 0x3400);                   /* QEMU / Bochs / VirtualBox power off */
+    cv = BACK; fill_rect(0, 0, W, H, 0x000000, 256);
+    text_c(F_UI, W / 2, H / 2, "It is now safe to turn off your computer.", 0xAEB8BE, 240);
+    present(0, 0, W, H);
+    for (;;) __asm__ volatile("cli; hlt");
+#else
+    for (;;) plat_wait(100);
+#endif
+}
+static void rtc_set_hm(int h, int m) {              /* h:m is what the clock shows now (time zone already included) */
+#ifndef HOST
+    int raw = h * 60 + m - TZ_OFFSET_MIN; u8 b, hh, mm;
+    while (raw < 0) raw += 1440;
+    while (raw >= 1440) raw -= 1440;
+    hh = (u8)(raw / 60); mm = (u8)(raw % 60);
+    b = cmos(0x0B);
+    outb(0x70, 0x0B); outb(0x71, (u8)(b | 0x80));  /* freeze the clock while writing */
+    if (!(b & 2)) { u8 pm = hh >= 12 ? 0x80 : 0; hh = (u8)(hh % 12 ? hh % 12 : 12); if (!(b & 4)) hh = (u8)(((hh / 10) << 4) | (hh % 10)); hh |= pm; }
+    else if (!(b & 4)) hh = (u8)(((hh / 10) << 4) | (hh % 10));
+    if (!(b & 4)) mm = (u8)(((mm / 10) << 4) | (mm % 10));
+    outb(0x70, 4); outb(0x71, hh); outb(0x70, 2); outb(0x71, mm);
+    outb(0x70, 0x0B); outb(0x71, (u8)(b & ~0x80));
+#else
+    (void)h; (void)m;
+#endif
+}
+static void settings_reset(void) {
+    int i; const char *dn = "Nexora User", *dp = "11223344";
+    mspeed = 3; glass_lvl = 2; show_w = 1; clock24 = 0; cur_level = 3; accent = 0; anim_lvl = 2; accel_on = 1; show_names = 1; autolock_lvl = 0;
+    for (i = 0; dn[i]; i++) uname[i] = dn[i];
+    uname[i] = 0;
+    for (i = 0; dp[i]; i++) upass[i] = dp[i];
+    upass[i] = 0;
+    night_finish(); wp_choice = 0; WALL = WALL_N; set_msg = ""; set_edit = 0; st_dirty = 1;
+    cursor_resize(); refresh_all();
+}
+static void loading_toast(const char *t) {
+    int w = 380, h = 80, x = (W - w) / 2, y = (H - h) / 2;
+    cv = BACK; rrect(x, y, w, h, 20, 0x000000, 210);
+    text_c(F_UI, W / 2, y + 49, t, 0xFFFFFF, 250);
+    present(x, y, w, h);
+}
+
+/* ---- settings: 5 tabs (Display / Mouse / Time / System / About), geometry is relative to the window ---- */
 #define WT_X 40
 #define WT_Y 154
-static const char *TABN[3] = { "Display", "Mouse", "System" };
+#define NTAB 5
+#define TAB_X(i) (24 + (i) * 148)
+static const char *TABN[NTAB] = { "Display", "Mouse", "Time", "System", "About" };
 static void set_toggle(int x, int y, int on) {
     rrect(x, y, 52, 28, 14, on ? ui_acc : 0x3A4650, 256);
     disc(x + (on ? 38 : 14), y + 14, 10, 0, 0xFFFFFF, 0xFFFFFF, 256);
@@ -1705,27 +1850,28 @@ static void draw_cursor_sample(int x, int y) {          /* the real pointer, at 
 }
 static void app_settings(void) {
     int i; char v[16], n[12];
-    for (i = 0; i < 3; i++) set_chip(ax + 24 + i * 150, ay + 54, 138, 36, TABN[i], set_tab == i);
-    if (save_state > 0) text_r(F_UI, ax + AW - 30, ay + 78, "Saved to disk", 0x7CF29C, 230);
-    else if (save_state < 0) text_r(F_UI, ax + AW - 30, ay + 78, "Not saved (no disk)", 0xFF8A80, 230);
+    for (i = 0; i < NTAB; i++) set_chip(ax + TAB_X(i), ay + 54, 138, 36, TABN[i], set_tab == i);
+    if (save_state > 0) text_r(F_UI, ax + AW - 120, ay + 30, "Saved to disk", 0x7CF29C, 230);
+    else if (save_state < 0) text_r(F_UI, ax + AW - 120, ay + 30, "Not saved (no disk)", 0xFF8A80, 230);
     if (set_tab == 0) {
         int total = 2 + nwp;
         draw_text(F_BIG, ax + 40, ay + 140, "Wallpaper", 0xFFFFFF, 250);
-        text_r(F_UI, ax + 740, ay + 138, WPN[wp_choice], ui_acc, 250);
+        text_r(F_UI, ax + 740, ay + 138, wp_name(wp_choice), ui_acc, 250);
         for (i = 0; i < total; i++) {
             int tx = ax + WT_X + (i % 5) * 143, ty = ay + WT_Y + (i / 5) * 88, x, y;
             rrect(tx - 3, ty - 3, 134, 78, 9, i == wp_choice ? ui_acc : 0xFFFFFF, i == wp_choice ? 256 : 40);
-            for (y = 0; y < TH_; y++) for (x = 0; x < TW_; x++) BACK[(ty + y) * W + tx + x] = THUMBS[i * TW_ * TH_ + y * TW_ + x];
+            if ((i == 0 && bw_night < H) || (i == 1 && bw_dune < H)) fill_rect(tx, ty, TW_, TH_, 0x1B1D23, 256);     /* preview not built yet */
+            else for (y = 0; y < TH_; y++) for (x = 0; x < TW_; x++) BACK[(ty + y) * W + tx + x] = THUMBS[i * TW_ * TH_ + y * TW_ + x];
         }
-        if (!nwp) draw_text(F_UI, ax + 40, ay + 300, "Photo wallpapers: put walls.bin in the project folder and run make.", 0x8E99A2, 230);
+        if (!nwp) draw_text(F_UI, ax + 40, ay + 300, "Photo wallpapers: put images in the wallpapers folder and run make.", 0x8E99A2, 230);
         draw_text(F_BIG, ax + 40, ay + 364, "Accent color", 0xFFFFFF, 250);
         for (i = 0; i < 6; i++) {
             int cx = ax + 60 + i * 64, cy = ay + 404;
             disc(cx, cy, 20, 0, ACC1[i], ACC1[i], 256);
             if (i == accent) disc(cx, cy, 26, 22, 0xFFFFFF, 0xFFFFFF, 256);
         }
-        draw_text(F_UI, ax + 40, ay + 482, "24-hour clock", 0xFFFFFF, 245);  set_toggle(ax + 220, ay + 464, clock24);
-        draw_text(F_UI, ax + 380, ay + 482, "Show widgets", 0xFFFFFF, 245); set_toggle(ax + 560, ay + 464, show_w);
+        draw_text(F_UI, ax + 40, ay + 482, "Show app names", 0xFFFFFF, 245); set_toggle(ax + 250, ay + 464, show_names);
+        draw_text(F_UI, ax + 380, ay + 482, "Show widgets", 0xFFFFFF, 245);  set_toggle(ax + 560, ay + 464, show_w);
     } else if (set_tab == 1) {
         u2s(n, (u32)MSP[mspeed] * 5 / 10, 1); v[0] = 0; scat(v, n); scat(v, "."); u2s(n, (u32)MSP[mspeed] * 5 % 10, 1); scat(v, n); scat(v, "x");
         draw_text(F_BIG, ax + 40, ay + 144, "Mouse speed", 0xFFFFFF, 250);
@@ -1738,8 +1884,22 @@ static void app_settings(void) {
         rrect(ax + 40, ay + 372, 700, 84, 14, 0xFFFFFF, 22);
         draw_cursor_sample(ax + 370, ay + 386);
         draw_text(F_UI, ax + 40, ay + 488, "Pointer acceleration", 0xFFFFFF, 245); set_toggle(ax + 300, ay + 470, accel_on);
-    } else {
-        char cpu[64], r[40]; static const char *AN[4] = { "Off", "Fast", "Normal", "Slow" };
+    } else if (set_tab == 2) {
+        struct tm_ t; char ts[12], ap[4], ds[24], yr[8]; static const char *AL[5] = { "Off", "1 min", "5 min", "10 min", "30 min" };
+        rtc_time(&t); time_str(&t, ts, ap); date_str(&t, ds); u2s(yr, (u32)t.year, 1);
+        draw_text(F_BIG, ax + 40, ay + 144, "Date and time", 0xFFFFFF, 250);
+        { int x = draw_text(F_BIG, ax + 40, ay + 200, ts, ui_acc, 250); draw_text(F_UI, x + 8, ay + 200, ap, ui_acc, 250); }
+        scat(ds, " "); scat(ds, yr);
+        text_r(F_UI, ax + 740, ay + 198, ds, 0xAEB8BE, 240);
+        draw_text(F_UI, ax + 40, ay + 268, "Hour", 0xFFFFFF, 245);
+        set_chip(ax + 140, ay + 240, 52, 40, "-", 0); u2s(n, (u32)t.h, 2); text_c(F_UI, ax + 226, ay + 268, n, 0xFFFFFF, 250); set_chip(ax + 260, ay + 240, 52, 40, "+", 0);
+        draw_text(F_UI, ax + 420, ay + 268, "Minute", 0xFFFFFF, 245);
+        set_chip(ax + 540, ay + 240, 52, 40, "-", 0); u2s(n, (u32)t.m, 2); text_c(F_UI, ax + 626, ay + 268, n, 0xFFFFFF, 250); set_chip(ax + 660, ay + 240, 52, 40, "+", 0);
+        draw_text(F_UI, ax + 40, ay + 346, "24-hour clock", 0xFFFFFF, 245); set_toggle(ax + 230, ay + 328, clock24);
+        draw_text(F_UI, ax + 40, ay + 404, "Auto-lock after", 0xAEB8BE, 230);
+        for (i = 0; i < 5; i++) set_chip(ax + 40 + i * 130, ay + 416, 120, 40, AL[i], autolock_lvl == i);
+    } else if (set_tab == 3) {
+        static const char *AN[4] = { "Off", "Fast", "Normal", "Slow" };
         draw_text(F_UI, ax + 40, ay + 140, "Display name", 0xAEB8BE, 230);
         set_field(ax + 40, ay + 152, 360, 48, set_edit == 1);
         draw_text(F_UI, ax + 58, ay + 184, set_edit == 1 ? edbuf : uname, 0xFFFFFF, 250);
@@ -1753,14 +1913,29 @@ static void app_settings(void) {
         draw_text(F_UI, ax + 40, ay + 326, set_edit == 2 ? "Type a new password (4+ characters), then Enter" : set_msg, ui_acc, 235);
         draw_text(F_UI, ax + 40, ay + 372, "Animations", 0xAEB8BE, 230);
         for (i = 0; i < 4; i++) set_chip(ax + 40 + i * 130, ay + 384, 120, 40, AN[i], anim_lvl == i);
-        rrect(ax + 40, ay + 446, 200, 52, 26, 0xFFFFFF, 70);
-        rrect(ax + 41, ay + 447, 198, 50, 25, 0x08161C, 235);
-        text_c(F_UI, ax + 140, ay + 480, "Lock screen", 0xFFFFFF, 250);
-        cpu_brand(cpu);
+        set_chip(ax + 40, ay + 446, 180, 52, "Lock screen", 0);
+        set_chip(ax + 236, ay + 446, 180, 52, "Restart", 0);
+        set_chip(ax + 432, ay + 446, 180, 52, "Shut down", 0);
+    } else {
+        char cpu[64], hs[16], r[40], d[24]; const char *acc; int row = 0;
+        static const char *LB[6] = { "Processor", "Display", "Disk", "Running on", "Uptime", "Wallpapers" };
+        draw_logo(ax + 40, ay + 112, 64, 75, 256);
+        draw_text(F_BIG, ax + 130, ay + 150, "Nexora OS", 0xFFFFFF, 250);
+        draw_text(F_UI, ax + 130, ay + 182, "Version 1.0", 0xAEB8BE, 230);
+        cpu_brand(cpu); hyper_sig(hs);
+        acc = starts(hs, "KVMK") ? "KVM (hardware speed)" : starts(hs, "TCGT") ? "TCG (slow software mode)" : starts(hs, "none") ? "unknown" : hs;
         u2s(n, (u32)W, 1); r[0] = 0; scat(r, n); scat(r, " x "); u2s(n, (u32)H, 1); scat(r, n);
-        text_fit(F_UI, ax + 280, ay + 470, cpu, AW - 280 - 30, 0xAEB8BE, 230);
-        draw_text(F_UI, ax + 280, ay + 500, "Nexora OS v1.0", 0xAEB8BE, 230);
-        text_r(F_UI, ax + AW - 30, ay + 500, r, 0xAEB8BE, 230);
+        if (disk_mb) { u2s(n, disk_mb, 1); d[0] = 0; scat(d, n); scat(d, " MB"); } else { d[0] = 0; scat(d, "not found"); }
+        for (i = 0; i < 6; i++) draw_text(F_UI, ax + 40, ay + 238 + i * 34, LB[i], 0x8E99A2, 230);
+        text_fit(F_UI, ax + 190, ay + 238 + row * 34, cpu, AW - 190 - 30, 0xFFFFFF, 245); row++;
+        draw_text(F_UI, ax + 190, ay + 238 + row * 34, r, 0xFFFFFF, 245); row++;
+        draw_text(F_UI, ax + 190, ay + 238 + row * 34, d, 0xFFFFFF, 245); row++;
+        draw_text(F_UI, ax + 190, ay + 238 + row * 34, acc, starts(hs, "TCGT") ? 0xFF8A80 : 0x7CF29C, 245); row++;
+        u2s(n, ms_now() / 60000u, 1); v[0] = 0; scat(v, n); scat(v, " min");
+        draw_text(F_UI, ax + 190, ay + 238 + row * 34, v, 0xFFFFFF, 245); row++;
+        u2s(n, (u32)(2 + nwp), 1);
+        draw_text(F_UI, ax + 190, ay + 238 + row * 34, n, 0xFFFFFF, 245);
+        set_chip(ax + 40, ay + 450, 280, 48, reset_armed ? "Click again to confirm" : "Reset all settings", reset_armed);
     }
 }
 static void settings_commit(void) {                     /* Enter pressed in the name / password field */
@@ -1776,24 +1951,40 @@ static void settings_commit(void) {                     /* Enter pressed in the 
 }
 static void settings_click(int rx, int ry) {
     int i;
-    if (ry >= 54 && ry < 90) { for (i = 0; i < 3; i++) if (rx >= 24 + i * 150 && rx < 24 + i * 150 + 138) { set_tab = i; set_edit = 0; set_msg = ""; dyn_redraw(); } return; }
+    if (ry >= 54 && ry < 90) { for (i = 0; i < NTAB; i++) if (rx >= TAB_X(i) && rx < TAB_X(i) + 138) { set_tab = i; set_edit = 0; set_msg = ""; reset_armed = 0; dyn_redraw(); } return; }
+    if (!(set_tab == 4 && inrect(rx, ry, 40, 450, 280, 48))) reset_armed = 0;
     if (set_tab == 0) {
         if (ry >= WT_Y && ry < WT_Y + 2 * 88 && rx >= WT_X && rx < WT_X + 5 * 143) {
             int c = (rx - WT_X) / 143, r = (ry - WT_Y) / 88, k = r * 5 + c;
-            if ((rx - WT_X) % 143 < 128 && (ry - WT_Y) % 88 < 72 && k < 2 + nwp && k != wp_choice) { wp_select(k); st_dirty = 1; refresh_all(); }
+            if ((rx - WT_X) % 143 < 128 && (ry - WT_Y) % 88 < 72 && k < 2 + nwp && k != wp_choice) {
+                if (k >= 2 || (k == 0 && bw_night < H) || (k == 1 && bw_dune < H)) loading_toast("Loading wallpaper...");
+                wp_select(k); st_dirty = 1; refresh_all();
+            }
         } else if (ry >= 374 && ry < 434) {
             for (i = 0; i < 6; i++) { int dx = rx - (60 + i * 64), dy = ry - 404; if (dx * dx + dy * dy <= 26 * 26 && i != accent) { accent = i; st_dirty = 1; refresh_all(); } }
-        } else if (inrect(rx, ry, 214, 458, 64, 40)) { clock24 ^= 1; st_dirty = 1; refresh_all(); }
+        } else if (inrect(rx, ry, 244, 458, 64, 40)) { show_names ^= 1; st_dirty = 1; dyn_redraw(); }
         else if (inrect(rx, ry, 554, 458, 64, 40)) { show_w ^= 1; st_dirty = 1; refresh_all(); }
     } else if (set_tab == 1) {
         if (ry >= 146 && ry < 206 && rx >= 16 && rx <= 764) { int v = ((rx - 40) * 4 + 350) / 700; if (v < 0) v = 0; if (v > 4) v = 4; mspeed = v; st_dirty = 1; dyn_redraw(); }
         else if (ry >= 276 && ry < 336 && rx >= 16 && rx <= 764) { int v = ((rx - 40) * 4 + 350) / 700; if (v < 0) v = 0; if (v > 4) v = 4; if (v != cur_level) { cur_level = v; st_dirty = 1; cursor_resize(); } dyn_redraw(); }
         else if (inrect(rx, ry, 294, 464, 64, 40)) { accel_on ^= 1; st_dirty = 1; dyn_redraw(); }
-    } else {
+    } else if (set_tab == 2) {
+        struct tm_ t; rtc_time(&t);
+        if (inrect(rx, ry, 140, 240, 52, 40)) { rtc_set_hm((t.h + 23) % 24, t.m); refresh_all(); }
+        else if (inrect(rx, ry, 260, 240, 52, 40)) { rtc_set_hm((t.h + 1) % 24, t.m); refresh_all(); }
+        else if (inrect(rx, ry, 540, 240, 52, 40)) { rtc_set_hm(t.h, (t.m + 59) % 60); refresh_all(); }
+        else if (inrect(rx, ry, 660, 240, 52, 40)) { rtc_set_hm(t.h, (t.m + 1) % 60); refresh_all(); }
+        else if (inrect(rx, ry, 224, 322, 64, 40)) { clock24 ^= 1; st_dirty = 1; refresh_all(); }
+        else if (ry >= 416 && ry < 456) { for (i = 0; i < 5; i++) if (rx >= 40 + i * 130 && rx < 160 + i * 130) { autolock_lvl = i; st_dirty = 1; last_input = ms_now(); dyn_redraw(); } }
+    } else if (set_tab == 3) {
         if (inrect(rx, ry, 40, 152, 500, 48)) { if (set_edit == 1 && rx >= 420) settings_commit(); else if (set_edit != 1) { set_edit = 1; for (i = 0; uname[i]; i++) edbuf[i] = uname[i]; edbuf[i] = 0; edn = i; set_msg = ""; } dyn_redraw(); }
         else if (inrect(rx, ry, 40, 248, 500, 48)) { if (set_edit == 2 && rx >= 420) settings_commit(); else if (set_edit != 2) { set_edit = 2; edbuf[0] = 0; edn = 0; set_msg = ""; } dyn_redraw(); }
         else if (ry >= 384 && ry < 424) { for (i = 0; i < 4; i++) if (rx >= 40 + i * 130 && rx < 160 + i * 130) { anim_lvl = i; st_dirty = 1; dyn_redraw(); } }
-        else if (inrect(rx, ry, 40, 446, 200, 52)) want_lock = 1;
+        else if (inrect(rx, ry, 40, 446, 180, 52)) want_lock = 1;
+        else if (inrect(rx, ry, 236, 446, 180, 52)) power_restart();
+        else if (inrect(rx, ry, 432, 446, 180, 52)) power_off();
+    } else {
+        if (inrect(rx, ry, 40, 450, 280, 48)) { if (!reset_armed) { reset_armed = 1; dyn_redraw(); } else { reset_armed = 0; settings_reset(); } }
     }
 }
 static void draw_app(void) {
@@ -1893,6 +2084,7 @@ static void layer_rect(int L, int *x, int *y, int *w, int *h) {
 static int rect_hit(int x1, int y1, int w1, int h1, int x2, int y2, int w2, int h2) { return x1 < x2 + w2 && x2 < x1 + w1 && y1 < y2 + h2 && y2 < y1 + h1; }
 static int layer_on(int L) { return L == 0 ? menu_open : L == 3 ? open_app >= 0 : 1; }
 static void dyn_redraw_part(int parts) {
+    u32 rd0 = ms_now();
     int dirty = parts & 7, L, M, changed = 1, x, y, w, h, x2, y2, w2, h2;
     if ((parts & 8) && open_app >= 0) dirty |= 8;
     if ((parts & 8) && dr_w) {                       /* the window moved: whatever was under its old place must be redrawn too */
@@ -1918,6 +2110,7 @@ static void dyn_redraw_part(int parts) {
     if ((parts & 8) && dr_w) present(dr_x, dr_y, dr_w, AH);
     for (L = 0; L < 4; L++) if (dirty & (1 << L)) { layer_rect(L, &x, &y, &w, &h); present(x, y, w, h); }
     if (open_app >= 0) { dr_x = ax; dr_y = ay; dr_w = AW; } else dr_w = 0;
+    pf_redraw = ms_now() - rd0;
     cursor_draw();
 }
 static void scene_full(void) {
@@ -2011,8 +2204,29 @@ static void on_move(void) {
     }
     if (parts) { pend = 1; pend_parts |= parts; }
 }
+/* ---- F3: performance overlay (frame times + accelerator) ---- */
+static int perf_on, pf_mv;
+static u32 pf_last, pf_max, pf_next;
+static void perf_draw(void) {
+    char b[100], n[12], h[16]; int x = 420, y = 6, w = 800, hh = 36;
+    restore_desk(x, y, w, hh);
+    if (perf_on) {
+        const char *acc;
+        hyper_sig(h);
+        acc = starts(h, "KVMK") ? "KVM (hardware speed)" : starts(h, "TCGT") ? "TCG (SLOW software mode)" : starts(h, "none") ? "unknown (no hypervisor flag)" : h;
+        b[0] = 0; scat(b, acc);
+        scat(b, " | loop max "); u2s(n, pf_max, 1); scat(b, n);
+        scat(b, " ms | redraw "); u2s(n, pf_redraw, 1); scat(b, n);
+        scat(b, " ms | mouse "); u2s(n, (u32)pf_mv, 1); scat(b, n); scat(b, "/s");
+        rrect(x, y, w, hh, 12, 0x000000, 170);
+        draw_text(F_UI, x + 14, y + 25, b, starts(h, "TCGT") ? 0xFF8A80 : 0x7CF29C, 250);
+    }
+    present(x, y, w, hh);
+    cursor_draw();
+}
 /* returns 1 when the user asked to lock the screen */
 static int desk_key(int c) {
+    if (c == 0x103) { perf_on ^= 1; pf_max = 0; pf_mv = 0; pf_next = ms_now() + 1000; perf_draw(); return 0; }
     if (open_app == 4 && set_edit) {                 /* typing in Settings (name / password) */
         if (c == 27) { set_edit = 0; set_msg = ""; }
         else if (c == 10) settings_commit();
@@ -2074,16 +2288,20 @@ static void desktop_screen(void) {
     kb_shift = 0; kb_ext = 0; cur_on = 0; mouse_reset();
     mx = W / 2; my = H / 2; cursor_draw();
     SNAP("desk0");
+    pf_last = ms_now(); last_input = pf_last;
     for (;;) {
+        { u32 now = ms_now(), dt = now - pf_last; pf_last = now; if (dt > pf_max) pf_max = dt; }   /* longest loop = biggest stutter */
         mouse_drain();                                       /* take ALL waiting mouse bytes first */
         for (k = 0; k < 6; k++) {
             int c = key_char();
-            if (c) { if (desk_key(c)) return; break; }
+            if (c) { last_input = ms_now(); if (desk_key(c)) return; break; }
         }
         if (want_lock) { want_lock = 0; return; }
         if (drag && !(mbtn & 1)) drag = 0;
-        if (mx != cur_x || my != cur_y) { on_move(); cursor_update(); }
-        if (mclick) { mclick = 0; desk_click(mx, my); SNAP("click"); }
+        if (mx != cur_x || my != cur_y) { on_move(); cursor_update(); pf_mv++; last_input = ms_now(); }
+        if (mclick) { mclick = 0; last_input = ms_now(); desk_click(mx, my); SNAP("click"); }
+        if (autolock_lvl && ms_now() - last_input > (u32)ALK[autolock_lvl] * 60000u) return;      /* idle -> lock */
+        if (perf_on && ms_now() >= pf_next) { pf_next = ms_now() + 1000; perf_draw(); pf_max = 0; pf_mv = 0; }
         if (st_dirty && !(mbtn & 1)) { st_dirty = 0; settings_save(); }
         if (pend && ms_now() - ldm >= 16) { int p = pend_parts; pend = 0; pend_parts = 0; ldm = ms_now(); dyn_redraw_part(p); }   /* only the part that changed */
         if (want_lock) { want_lock = 0; return; }
@@ -2092,6 +2310,7 @@ static void desktop_screen(void) {
             if (lastm >= 0 && t.m != lastm) refresh_all();
             lastm = t.m;
         }
+        if (!pend && !(mbtn & 1) && ms_now() - last_input > 150) idle_build(2);
         plat_wait(1);
     }
 }

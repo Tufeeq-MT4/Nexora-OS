@@ -25,7 +25,14 @@ boot.bin: boot.S kernel.bin
 	ld -m elf_i386 -Ttext 0x7C00 -e _start -o boot.elf boot.o && \
 	objcopy -O binary boot.elf boot.bin
 
-os.img: boot.bin kernel.bin
+# builds walls.bin from the pictures in the wallpapers folder (needs: pip install pillow)
+walls.bin: $(wildcard wallpapers/*)
+	@if ls wallpapers/*.* >/dev/null 2>&1; then \
+	  echo "Building walls.bin from the wallpapers folder..."; \
+	  python3 make_walls.py wallpapers/* || echo "WARNING: could not build walls.bin (try: pip install pillow)"; \
+	else echo "NOTE: no wallpapers folder - using the existing walls.bin if there is one"; fi
+
+os.img: boot.bin kernel.bin walls.bin
 	@if [ -f os.img ]; then dd if=os.img of=.settings.sec bs=512 skip=2800 count=1 status=none 2>/dev/null || true; fi
 	dd if=/dev/zero of=os.img bs=512 count=2880 status=none
 	dd if=boot.bin of=os.img conv=notrunc status=none
