@@ -40,6 +40,15 @@ static u32 pf_redraw;                              /* last partial redraw time i
 static int cur_level = 3;                          /* cursor size 0..4 (Settings) */
 static int accent, anim_lvl = 2, accel_on = 1, set_tab, set_edit, edn, save_state;
 static const char *set_msg = "";
+static int tz_idx = 3, kb_rate = 1, kb_delay = 1, win_theme, win_glass, autooff_lvl;   /* time zone, keyboard repeat, window style, auto shut down */
+static const u32 THB[4] = { 0x08161C, 0x10141A, 0x0A1124, 0x180E20 };               /* window background tints */
+struct tz_ { short m; const char *n; };
+static const struct tz_ TZS[16] = { { -480, "-8 Seattle" }, { -300, "-5 New York" }, { -180, "-3 Sao Paulo" }, { 0, "+0 London" },
+    { 60, "+1 Paris" }, { 120, "+2 Cairo" }, { 180, "+3 Riyadh" }, { 240, "+4 Dubai" },
+    { 300, "+5 Karachi" }, { 330, "+5:30 Delhi" }, { 360, "+6 Dhaka" }, { 420, "+7 Bangkok" },
+    { 480, "+8 Singapore" }, { 540, "+9 Tokyo" }, { 600, "+10 Sydney" }, { 720, "+12 Auckland" } };
+static const u8 ALO[5] = { 0, 15, 30, 60, 120 };                                      /* auto shut down minutes */
+static void power_off(void);
 static char uname[24] = "Nexora User", upass[24] = "11223344", edbuf[24];
 static const u32 ACC1[6] = { 0x2FD8D0, 0x4C8DFF, 0xA970FF, 0xFF5FA2, 0x5BE08A, 0xFFA23A };   /* accent colours */
 static const u32 ACC2[6] = { 0x4FE3DC, 0x7FB0FF, 0xC9A4FF, 0xFF9CC6, 0x8CF0B0, 0xFFC46B };   /* matching glass edges */
@@ -63,6 +72,7 @@ static u8  mpk[3];
   extern void host_rtc(u8 *s, u8 *m, u8 *h, u8 *d, u8 *mo, u8 *y);
   extern void host_snap(const char *name);
   extern void host_cpu(char *out);
+  extern void host_rtc_set(int y, int mo, int d, int h, int m);
   #include <string.h>
   #define SNAP(n) host_snap(n)
   static void plat_init(void) {
@@ -313,6 +323,34 @@ static u8  mpk[3];
       return inb(0x60);
   }
 #endif
+
+/* ---- keyboard repeat (PS/2 typematic) and PCI network adapter scan ---- */
+static const u8 KBR[4] = { 0x14, 0x0B, 0x06, 0x02 };       /* slow / normal / fast / max */
+static void kbd_apply(void) {
+#ifndef HOST
+    u8 v = (u8)((kb_delay << 5) | KBR[kb_rate]); int g;
+    for (g = 0; g < 100000 && (inb(0x64) & 2); g++) { }
+    outb(0x60, 0xF3);
+    for (g = 0; g < 100000 && (inb(0x64) & 2); g++) { }
+    outb(0x60, v);
+#endif
+}
+static int pci_net(u32 *vid, u32 *did) {                    /* first network card on the PCI bus */
+#ifdef HOST
+    *vid = 0x8086; *did = 0x100E; return 1;
+#else
+    int d, f;
+    for (d = 0; d < 32; d++) for (f = 0; f < 8; f++) {
+        u32 a = 0x80000000u | ((u32)d << 11) | ((u32)f << 8), id, cls, ht;
+        __asm__ volatile("outl %0,%1" : : "a"(a), "Nd"((u16)0xCF8)); __asm__ volatile("inl %1,%0" : "=a"(id) : "Nd"((u16)0xCFC));
+        if ((id & 0xFFFF) == 0xFFFF) { if (f == 0) break; continue; }
+        a |= 8; __asm__ volatile("outl %0,%1" : : "a"(a), "Nd"((u16)0xCF8)); __asm__ volatile("inl %1,%0" : "=a"(cls) : "Nd"((u16)0xCFC));
+        if ((cls >> 24) == 2) { *vid = id & 0xFFFF; *did = id >> 16; return 1; }
+        if (f == 0) { a = (a & ~0xFFu) | 0x0C; __asm__ volatile("outl %0,%1" : : "a"(a), "Nd"((u16)0xCF8)); __asm__ volatile("inl %1,%0" : "=a"(ht) : "Nd"((u16)0xCFC)); if (!((ht >> 16) & 0x80)) break; }
+    }
+    return 0;
+#endif
+}
 
 /* ======================================================================
  *  small helpers
@@ -938,7 +976,7 @@ static void rtc_time(struct tm_ *t) {
     } else if (!(b & 2) && (h & 0x80)) h = (u8)(((h & 0x7F) % 12) + 12);
 #endif
     t->s = s; t->year = 2000 + y; t->mon = mo ? mo : 1; t->day = d ? d : 1;
-    int mins = h * 60 + m + TZ_OFFSET_MIN;
+    int mins = h * 60 + m + TZS[tz_idx].m;
     while (mins < 0)     { mins += 1440; if (--t->day < 1) { if (--t->mon < 1) { t->mon = 12; t->year--; } t->day = dim(t->year, t->mon); } }
     while (mins >= 1440) { mins -= 1440; if (++t->day > dim(t->year, t->mon)) { t->day = 1; if (++t->mon > 12) { t->mon = 1; t->year++; } } }
     t->h = mins / 60; t->m = mins % 60;
@@ -1047,10 +1085,11 @@ static void settings_save(void) {
     sb[10] = (u8)accent; sb[11] = (u8)anim_lvl; sb[12] = (u8)accel_on; sb[13] = (u8)show_names; sb[14] = (u8)autolock_lvl;
     for (i = 0; i < 23 && uname[i]; i++) sb[16 + i] = (u8)uname[i];
     for (i = 0; i < 23 && upass[i]; i++) sb[40 + i] = (u8)upass[i];
+    sb[64] = (u8)tz_idx; sb[65] = (u8)kb_rate; sb[66] = (u8)kb_delay; sb[67] = (u8)win_theme; sb[68] = (u8)win_glass; sb[69] = (u8)autooff_lvl; sb[70] = 0x5A;     /* 0x5A = the new fields are valid (older saves do not have it) */
     save_state = -1;
     if (ata_write(ST_LBA, sb) == 0 && ata_read(ST_LBA, 1, chk) == 0) {          /* read it back to be sure it really was written */
-        for (i = 0; i < 64 && chk[i] == sb[i]; i++) { }
-        if (i == 64) save_state = 1;
+        for (i = 0; i < 128 && chk[i] == sb[i]; i++) { }
+        if (i == 128) save_state = 1;
     }
 }
 static void settings_load(void) {
@@ -1068,6 +1107,15 @@ static void settings_load(void) {
     if (n > 0) { for (i = 0; i < n; i++) uname[i] = (char)sb[16 + i]; uname[n] = 0; }
     for (n = 0; n < 23 && sb[40 + n] >= 32 && sb[40 + n] < 127; n++) { }
     if (n >= 4) { for (i = 0; i < n; i++) upass[i] = (char)sb[40 + i]; upass[n] = 0; }
+    if (sb[70] == 0x5A) {
+        if (sb[64] < 16) tz_idx = sb[64];
+        if (sb[65] <= 3) kb_rate = sb[65];
+        if (sb[66] <= 2) kb_delay = sb[66];
+        if (sb[67] <= 3) win_theme = sb[67];
+        win_glass = sb[68] ? 1 : 0;
+        if (sb[69] <= 4) autooff_lvl = sb[69];
+    }
+    kbd_apply();
     save_state = 1;
     if (sb[4] == 1) { wp_choice = 1; WALL = WALL_D; bw_need = 1; }
     else if (sb[4] >= 2 && sb[4] - 2 < nwp) { wp_load_photo(sb[4] - 2); wp_choice = sb[4]; WALL = WALL_P; bw_need = 2; }
@@ -1358,6 +1406,8 @@ static void lock_screen(void) {
         int c; mouse_drain(); c = key_char();
         if (c == 10 || mclick) break;
         idle_build(4);
+        if (c) last_input = ms_now();
+        if (autooff_lvl && ms_now() - last_input > (u32)ALO[autooff_lvl] * 60000u) power_off();
         if (ms_now() - tc > 400) {
             struct tm_ t; tc = ms_now(); rtc_time(&t);
             if (lastm >= 0 && t.m != lastm) redraw_clock();
@@ -1374,6 +1424,8 @@ static void lock_screen(void) {
         int c; mouse_drain(); c = key_char();
         mclick = 0;
         idle_build(4);
+        if (c) last_input = ms_now();
+        if (autooff_lvl && ms_now() - last_input > (u32)ALO[autooff_lvl] * 60000u) power_off();
         if (c == 8 && n > 0) { n--; draw_login(0, n, 0); present(rx, ry, rw, rh); }
         else if (c == 27)    { n = 0; draw_login(0, n, 0); present(rx, ry, rw, rh); }
         else if (c >= 32 && c < 127 && n < 20) {
@@ -1404,8 +1456,9 @@ static void lock_screen(void) {
  *  SCENE 4 : DESKTOP  (top bar, widgets, windows, start menu, taskbar, apps)
  * ====================================================================== */
 #define NAPPS 5
-#define AW 780
-#define AH 520
+static int aw_ = 780, ah_ = 520;                  /* window size of the app that is open (Settings is bigger) */
+#define AW aw_
+#define AH ah_
 static const char *APPN[NAPPS] = { "Explorer", "Notepad", "Calculator", "Terminal", "Settings" };
 static const char *APPS[NAPPS] = { "Files", "Notepad", "Calc", "Terminal", "Settings" };
 static const u32 IC1[NAPPS] = { 0x4FA3FF, 0xFFC371, 0x7CF29C, 0x3A3F4A, 0xFF7AA8 };
@@ -1415,7 +1468,7 @@ static const u32 IC2[NAPPS] = { 0x2B6BE0, 0xF08A24, 0x1FA2A0, 0x0E1014, 0x7A5CFF
 static int open_app = -1, menu_open = 1, ax, ay, drag, dgx, dgy, hov_menu = -1, hov_tb = -1;
 static int sfocus, want_lock;
 static char sbuf[24]; static int sn;
-static int dr_x, dr_y, dr_w;                       /* last drawn app window (for erasing) */
+static int dr_x, dr_y, dr_w, dr_h;                       /* last drawn app window (for erasing) */
 /* notepad */
 static char npbuf[2048]; static int nplen;
 /* terminal */
@@ -1508,7 +1561,7 @@ static void win_controls(int x, int y, int w) {
 }
 static void win_frame(int x, int y, int w, int h, const char *title, u32 fill) {
     rrect(x, y, w, h, 14, ACC2[accent], 70);
-    rrect(x + 1, y + 1, w - 2, h - 2, 13, 0x08161C, fill);
+    rrect(x + 1, y + 1, w - 2, h - 2, 13, THB[win_theme], fill);
     fill_rect(x + 12, y + 44, w - 24, 1, 0xFFFFFF, 36);
     draw_text(F_UI, x + 18, y + 30, title, 0xDDE6EA, 235);
     win_controls(x, y, w);
@@ -1777,26 +1830,31 @@ static void power_off(void) {
     for (;;) plat_wait(100);
 #endif
 }
-static void rtc_set_hm(int h, int m) {              /* h:m is what the clock shows now (time zone already included) */
+static u8 bcd(u8 v) { return (u8)(((v / 10) << 4) | (v % 10)); }
+static void rtc_write(int y, int mo, int d, int h, int m) {   /* raw clock values (time zone already taken out) */
 #ifndef HOST
-    int raw = h * 60 + m - TZ_OFFSET_MIN; u8 b, hh, mm;
-    while (raw < 0) raw += 1440;
-    while (raw >= 1440) raw -= 1440;
-    hh = (u8)(raw / 60); mm = (u8)(raw % 60);
-    b = cmos(0x0B);
+    u8 b = cmos(0x0B), hh = (u8)h, mm = (u8)m, dd = (u8)d, mon = (u8)mo, yy = (u8)(y % 100);
     outb(0x70, 0x0B); outb(0x71, (u8)(b | 0x80));  /* freeze the clock while writing */
-    if (!(b & 2)) { u8 pm = hh >= 12 ? 0x80 : 0; hh = (u8)(hh % 12 ? hh % 12 : 12); if (!(b & 4)) hh = (u8)(((hh / 10) << 4) | (hh % 10)); hh |= pm; }
-    else if (!(b & 4)) hh = (u8)(((hh / 10) << 4) | (hh % 10));
-    if (!(b & 4)) mm = (u8)(((mm / 10) << 4) | (mm % 10));
+    if (!(b & 2)) { u8 pm = hh >= 12 ? 0x80 : 0; hh = (u8)(hh % 12 ? hh % 12 : 12); if (!(b & 4)) hh = bcd(hh); hh |= pm; }
+    else if (!(b & 4)) hh = bcd(hh);
+    if (!(b & 4)) { mm = bcd(mm); dd = bcd(dd); mon = bcd(mon); yy = bcd(yy); }
     outb(0x70, 4); outb(0x71, hh); outb(0x70, 2); outb(0x71, mm);
+    outb(0x70, 7); outb(0x71, dd); outb(0x70, 8); outb(0x71, mon); outb(0x70, 9); outb(0x71, yy);
     outb(0x70, 0x0B); outb(0x71, (u8)(b & ~0x80));
 #else
-    (void)h; (void)m;
+    host_rtc_set(y, mo, d, h, m);
 #endif
+}
+static void rtc_set_local(int y, int mo, int d, int h, int m) {   /* what the clock should SHOW now (time zone included) */
+    int mins = h * 60 + m - TZS[tz_idx].m;
+    while (mins < 0)     { mins += 1440; if (--d < 1) { if (--mo < 1) { mo = 12; y--; } d = dim(y, mo); } }
+    while (mins >= 1440) { mins -= 1440; if (++d > dim(y, mo)) { d = 1; if (++mo > 12) { mo = 1; y++; } } }
+    rtc_write(y, mo, d, mins / 60, mins % 60);
 }
 static void settings_reset(void) {
     int i; const char *dn = "Nexora User", *dp = "11223344";
     mspeed = 3; glass_lvl = 2; show_w = 1; clock24 = 0; cur_level = 3; accent = 0; anim_lvl = 2; accel_on = 1; show_names = 1; autolock_lvl = 0;
+    tz_idx = 3; kb_rate = 1; kb_delay = 1; win_theme = 0; win_glass = 0; autooff_lvl = 0; kbd_apply();
     for (i = 0; dn[i]; i++) uname[i] = dn[i];
     uname[i] = 0;
     for (i = 0; dp[i]; i++) upass[i] = dp[i];
@@ -1811,12 +1869,55 @@ static void loading_toast(const char *t) {
     present(x, y, w, h);
 }
 
-/* ---- settings: 5 tabs (Display / Mouse / Time / System / About), geometry is relative to the window ---- */
-#define WT_X 40
-#define WT_Y 154
-#define NTAB 5
-#define TAB_X(i) (24 + (i) * 148)
-static const char *TABN[NTAB] = { "Display", "Mouse", "Time", "System", "About" };
+/* ======================================================================
+ *  SETTINGS APP  (Windows style: search + sidebar + 10 pages)
+ *  Every control registers its own click area while it is drawn (hit()),
+ *  so the drawing and the clicking can never drift apart.
+ * ====================================================================== */
+#define NPG 10
+#define CX0 264                                   /* content area, relative to the window */
+#define CW  720
+#define SX(v) (ax + (v))
+#define SY(v) (ay + (v))
+enum { H_NONE, H_PAGE, H_GOTO, H_SEARCH, H_SRES, H_T24, H_TWID, H_TNAMES, H_TGLASSW, H_TACCEL, H_WALL, H_ACC, H_THEME, H_ANIM,
+       H_MSL, H_CSL, H_KRATE, H_KDELAY, H_TEST, H_TZ, H_DAY, H_MON, H_YEAR, H_HOUR, H_MIN, H_NAME, H_NAMEB, H_PASS, H_PASSB,
+       H_ALOCK, H_AOFF, H_LOCK, H_RESTART, H_OFF, H_RESET };
+struct hit_ { short x, y, w, h, id, a; };
+#define MAXHIT 200
+static struct hit_ hits[MAXHIT];
+static int nhit;
+static void hit(int rx, int ry, int w, int h, int id, int a) {
+    if (nhit < MAXHIT) { hits[nhit].x = (short)rx; hits[nhit].y = (short)ry; hits[nhit].w = (short)w; hits[nhit].h = (short)h; hits[nhit].id = (short)id; hits[nhit].a = (short)a; nhit++; }
+}
+static const char *const PGN[NPG] = { "Home", "System", "Network", "Personalization", "Devices", "Time & date", "Accounts", "Storage", "Power & lock", "About" };
+static const u32 PGC[NPG] = { 0xFFB347, 0x4FA3FF, 0x3DD6C6, 0xFF7AA8, 0x9B8CFF, 0x58D68D, 0x5DADE2, 0xF5B041, 0xEC7063, 0xA9B7C0 };
+struct srch_ { const char *n; unsigned char pg; };
+static const struct srch_ SRCH[] = {
+    { "Wallpaper", 3 }, { "Accent color", 3 }, { "Window style", 3 }, { "Glass windows", 3 }, { "Show widgets", 3 }, { "App names", 3 },
+    { "Resolution", 1 }, { "Display", 1 }, { "Animations", 1 }, { "Performance", 1 },
+    { "Wi-Fi", 2 }, { "Bluetooth", 2 }, { "Ethernet", 2 }, { "Network adapter", 2 },
+    { "Mouse speed", 4 }, { "Cursor size", 4 }, { "Pointer acceleration", 4 }, { "Keyboard repeat", 4 }, { "Keyboard test", 4 },
+    { "Time zone", 5 }, { "Set date", 5 }, { "Set time", 5 }, { "24-hour clock", 5 },
+    { "Display name", 6 }, { "Password", 6 }, { "Account", 6 },
+    { "Storage", 7 }, { "Disk space", 7 },
+    { "Auto-lock", 8 }, { "Auto shut down", 8 }, { "Lock screen", 8 }, { "Restart", 8 }, { "Shut down", 8 }, { "Power", 8 },
+    { "About", 9 }, { "Version", 9 }, { "Reset settings", 9 }
+};
+#define NSRCH ((int)(sizeof(SRCH) / sizeof(SRCH[0])))
+static int ci_has(const char *hay, const char *nd) {
+    int i, k;
+    if (!nd[0]) return 0;
+    for (i = 0; hay[i]; i++) { k = 0; while (nd[k] && hay[i + k] && lc(hay[i + k]) == lc(nd[k])) k++; if (!nd[k]) return 1; }
+    return 0;
+}
+static int srch_find(int *out, int max) {         /* settings whose name contains what was typed */
+    int i, n = 0;
+    for (i = 0; i < NSRCH && n < max; i++) if (ci_has(SRCH[i].n, edbuf) || ci_has(PGN[SRCH[i].pg], edbuf)) out[n++] = i;
+    return n;
+}
+
+/* ---- small drawing helpers (absolute screen coordinates) ---- */
+static u32 th_bg(void) { return THB[win_theme]; }
 static void set_toggle(int x, int y, int on) {
     rrect(x, y, 52, 28, 14, on ? ui_acc : 0x3A4650, 256);
     disc(x + (on ? 38 : 14), y + 14, 10, 0, 0xFFFFFF, 0xFFFFFF, 256);
@@ -1833,12 +1934,12 @@ static void set_slider(int x, int y, int w, int v, const char *lo, const char *h
 }
 static void set_chip(int x, int y, int w, int h, const char *t, int on) {
     rrect(x, y, w, h, h / 2, ui_acc, on ? 256 : 70);
-    if (!on) rrect(x + 1, y + 1, w - 2, h - 2, h / 2 - 1, 0x08161C, 235);
+    if (!on) rrect(x + 1, y + 1, w - 2, h - 2, h / 2 - 1, th_bg(), 235);
     text_c(F_UI, x + w / 2, y + h / 2 + 8, t, on ? 0x06141A : 0xFFFFFF, 250);
 }
 static void set_field(int x, int y, int w, int h, int editing) {
     rrect(x, y, w, h, 14, editing ? ui_acc : 0xFFFFFF, editing ? 230 : 60);
-    rrect(x + 1, y + 1, w - 2, h - 2, 13, 0x06121A, 235);
+    rrect(x + 1, y + 1, w - 2, h - 2, 13, mix(th_bg(), 0x000000, 70), 235);
 }
 static void draw_cursor_sample(int x, int y) {          /* the real pointer, at the size currently chosen */
     int i, j;
@@ -1848,97 +1949,360 @@ static void draw_cursor_sample(int x, int y) {          /* the real pointer, at 
         if (a && x + i < W && y + j < H) { u32 *p = &BACK[(y + j) * W + x + i]; *p = mix(*p, cur_g[j * CUR_W + i] * 0x010101u, a > 256 ? 256 : a); }
     }
 }
-static void app_settings(void) {
-    int i; char v[16], n[12];
-    for (i = 0; i < NTAB; i++) set_chip(ax + TAB_X(i), ay + 54, 138, 36, TABN[i], set_tab == i);
-    if (save_state > 0) text_r(F_UI, ax + AW - 120, ay + 30, "Saved to disk", 0x7CF29C, 230);
-    else if (save_state < 0) text_r(F_UI, ax + AW - 120, ay + 30, "Not saved (no disk)", 0xFF8A80, 230);
-    if (set_tab == 0) {
-        int total = 2 + nwp;
-        draw_text(F_BIG, ax + 40, ay + 140, "Wallpaper", 0xFFFFFF, 250);
-        text_r(F_UI, ax + 740, ay + 138, wp_name(wp_choice), ui_acc, 250);
-        for (i = 0; i < total; i++) {
-            int tx = ax + WT_X + (i % 5) * 143, ty = ay + WT_Y + (i / 5) * 88, x, y;
-            rrect(tx - 3, ty - 3, 134, 78, 9, i == wp_choice ? ui_acc : 0xFFFFFF, i == wp_choice ? 256 : 40);
-            if ((i == 0 && bw_night < H) || (i == 1 && bw_dune < H)) fill_rect(tx, ty, TW_, TH_, 0x1B1D23, 256);     /* preview not built yet */
-            else for (y = 0; y < TH_; y++) for (x = 0; x < TW_; x++) BACK[(ty + y) * W + tx + x] = THUMBS[i * TW_ * TH_ + y * TW_ + x];
-        }
-        if (!nwp) draw_text(F_UI, ax + 40, ay + 300, "Photo wallpapers: put images in the wallpapers folder and run make.", 0x8E99A2, 230);
-        draw_text(F_BIG, ax + 40, ay + 364, "Accent color", 0xFFFFFF, 250);
-        for (i = 0; i < 6; i++) {
-            int cx = ax + 60 + i * 64, cy = ay + 404;
-            disc(cx, cy, 20, 0, ACC1[i], ACC1[i], 256);
-            if (i == accent) disc(cx, cy, 26, 22, 0xFFFFFF, 0xFFFFFF, 256);
-        }
-        draw_text(F_UI, ax + 40, ay + 482, "Show app names", 0xFFFFFF, 245); set_toggle(ax + 250, ay + 464, show_names);
-        draw_text(F_UI, ax + 380, ay + 482, "Show widgets", 0xFFFFFF, 245);  set_toggle(ax + 560, ay + 464, show_w);
-    } else if (set_tab == 1) {
-        u2s(n, (u32)MSP[mspeed] * 5 / 10, 1); v[0] = 0; scat(v, n); scat(v, "."); u2s(n, (u32)MSP[mspeed] * 5 % 10, 1); scat(v, n); scat(v, "x");
-        draw_text(F_BIG, ax + 40, ay + 144, "Mouse speed", 0xFFFFFF, 250);
-        text_r(F_UI, ax + 740, ay + 142, v, ui_acc, 250);
-        set_slider(ax + 40, ay + 170, 700, mspeed, "Slow", "Fast");
-        u2s(n, (u32)CSC[cur_level], 1); v[0] = 0; scat(v, n); scat(v, "%");
-        draw_text(F_BIG, ax + 40, ay + 276, "Cursor size", 0xFFFFFF, 250);
-        text_r(F_UI, ax + 740, ay + 274, v, ui_acc, 250);
-        set_slider(ax + 40, ay + 300, 700, cur_level, "Small", "Big");
-        rrect(ax + 40, ay + 372, 700, 84, 14, 0xFFFFFF, 22);
-        draw_cursor_sample(ax + 370, ay + 386);
-        draw_text(F_UI, ax + 40, ay + 488, "Pointer acceleration", 0xFFFFFF, 245); set_toggle(ax + 300, ay + 470, accel_on);
-    } else if (set_tab == 2) {
-        struct tm_ t; char ts[12], ap[4], ds[24], yr[8]; static const char *AL[5] = { "Off", "1 min", "5 min", "10 min", "30 min" };
-        rtc_time(&t); time_str(&t, ts, ap); date_str(&t, ds); u2s(yr, (u32)t.year, 1);
-        draw_text(F_BIG, ax + 40, ay + 144, "Date and time", 0xFFFFFF, 250);
-        { int x = draw_text(F_BIG, ax + 40, ay + 200, ts, ui_acc, 250); draw_text(F_UI, x + 8, ay + 200, ap, ui_acc, 250); }
-        scat(ds, " "); scat(ds, yr);
-        text_r(F_UI, ax + 740, ay + 198, ds, 0xAEB8BE, 240);
-        draw_text(F_UI, ax + 40, ay + 268, "Hour", 0xFFFFFF, 245);
-        set_chip(ax + 140, ay + 240, 52, 40, "-", 0); u2s(n, (u32)t.h, 2); text_c(F_UI, ax + 226, ay + 268, n, 0xFFFFFF, 250); set_chip(ax + 260, ay + 240, 52, 40, "+", 0);
-        draw_text(F_UI, ax + 420, ay + 268, "Minute", 0xFFFFFF, 245);
-        set_chip(ax + 540, ay + 240, 52, 40, "-", 0); u2s(n, (u32)t.m, 2); text_c(F_UI, ax + 626, ay + 268, n, 0xFFFFFF, 250); set_chip(ax + 660, ay + 240, 52, 40, "+", 0);
-        draw_text(F_UI, ax + 40, ay + 346, "24-hour clock", 0xFFFFFF, 245); set_toggle(ax + 230, ay + 328, clock24);
-        draw_text(F_UI, ax + 40, ay + 404, "Auto-lock after", 0xAEB8BE, 230);
-        for (i = 0; i < 5; i++) set_chip(ax + 40 + i * 130, ay + 416, 120, 40, AL[i], autolock_lvl == i);
-    } else if (set_tab == 3) {
-        static const char *AN[4] = { "Off", "Fast", "Normal", "Slow" };
-        draw_text(F_UI, ax + 40, ay + 140, "Display name", 0xAEB8BE, 230);
-        set_field(ax + 40, ay + 152, 360, 48, set_edit == 1);
-        draw_text(F_UI, ax + 58, ay + 184, set_edit == 1 ? edbuf : uname, 0xFFFFFF, 250);
-        if (set_edit == 1) { int w = text_w(F_UI, edbuf); fill_rect(ax + 60 + w, ay + 164, 2, 24, 0xFFFFFF, 230); }
-        set_chip(ax + 420, ay + 152, 110, 48, set_edit == 1 ? "Save" : "Edit", set_edit == 1);
-        draw_text(F_UI, ax + 40, ay + 236, "Password", 0xAEB8BE, 230);
-        set_field(ax + 40, ay + 248, 360, 48, set_edit == 2);
-        { const char *pw = set_edit == 2 ? edbuf : upass; int k, len = (int)slen(pw), vis = len > 12 ? 12 : len;
-          for (k = 0; k < vis; k++) diamond(ax + 66 + k * 26, ay + 272, 8, 0xFFFFFF, 256); }
-        set_chip(ax + 420, ay + 248, 110, 48, set_edit == 2 ? "Save" : "Change", set_edit == 2);
-        draw_text(F_UI, ax + 40, ay + 326, set_edit == 2 ? "Type a new password (4+ characters), then Enter" : set_msg, ui_acc, 235);
-        draw_text(F_UI, ax + 40, ay + 372, "Animations", 0xAEB8BE, 230);
-        for (i = 0; i < 4; i++) set_chip(ax + 40 + i * 130, ay + 384, 120, 40, AN[i], anim_lvl == i);
-        set_chip(ax + 40, ay + 446, 180, 52, "Lock screen", 0);
-        set_chip(ax + 236, ay + 446, 180, 52, "Restart", 0);
-        set_chip(ax + 432, ay + 446, 180, 52, "Shut down", 0);
-    } else {
-        char cpu[64], hs[16], r[40], d[24]; const char *acc; int row = 0;
-        static const char *LB[6] = { "Processor", "Display", "Disk", "Running on", "Uptime", "Wallpapers" };
-        draw_logo(ax + 40, ay + 112, 64, 75, 256);
-        draw_text(F_BIG, ax + 130, ay + 150, "Nexora OS", 0xFFFFFF, 250);
-        draw_text(F_UI, ax + 130, ay + 182, "Version 1.0", 0xAEB8BE, 230);
-        cpu_brand(cpu); hyper_sig(hs);
-        acc = starts(hs, "KVMK") ? "KVM (hardware speed)" : starts(hs, "TCGT") ? "TCG (slow software mode)" : starts(hs, "none") ? "unknown" : hs;
-        u2s(n, (u32)W, 1); r[0] = 0; scat(r, n); scat(r, " x "); u2s(n, (u32)H, 1); scat(r, n);
-        if (disk_mb) { u2s(n, disk_mb, 1); d[0] = 0; scat(d, n); scat(d, " MB"); } else { d[0] = 0; scat(d, "not found"); }
-        for (i = 0; i < 6; i++) draw_text(F_UI, ax + 40, ay + 238 + i * 34, LB[i], 0x8E99A2, 230);
-        text_fit(F_UI, ax + 190, ay + 238 + row * 34, cpu, AW - 190 - 30, 0xFFFFFF, 245); row++;
-        draw_text(F_UI, ax + 190, ay + 238 + row * 34, r, 0xFFFFFF, 245); row++;
-        draw_text(F_UI, ax + 190, ay + 238 + row * 34, d, 0xFFFFFF, 245); row++;
-        draw_text(F_UI, ax + 190, ay + 238 + row * 34, acc, starts(hs, "TCGT") ? 0xFF8A80 : 0x7CF29C, 245); row++;
-        u2s(n, ms_now() / 60000u, 1); v[0] = 0; scat(v, n); scat(v, " min");
-        draw_text(F_UI, ax + 190, ay + 238 + row * 34, v, 0xFFFFFF, 245); row++;
-        u2s(n, (u32)(2 + nwp), 1);
-        draw_text(F_UI, ax + 190, ay + 238 + row * 34, n, 0xFFFFFF, 245);
-        set_chip(ax + 40, ay + 450, 280, 48, reset_armed ? "Click again to confirm" : "Reset all settings", reset_armed);
+static void st_card(int x, int y, int w, int h) { rrect(x, y, w, h, 14, 0xFFFFFF, 20); }
+static void st_sep(int x, int y, int w) { fill_rect(x + 16, y, w - 32, 1, 0xFFFFFF, 24); }
+static void st_head(int x, int y, const char *t) { draw_text(F_UI, x, y, t, 0xAEB8BE, 235); }
+static void st_chev(int x, int y) { line(x, y - 8, x + 8, y, 2, 0xAEB8BE, 230); line(x + 8, y, x, y + 8, 2, 0xAEB8BE, 230); }
+/* a 52 px row inside a card: label on the left, value on the right, optional arrow */
+static void st_row(int x, int y, int w, const char *t, const char *v, u32 vc, int chev) {
+    int lw = text_w(F_UI, t), right = x + w - (chev ? 52 : 20), maxw = right - (x + 18 + lw + 24);
+    draw_text(F_UI, x + 18, y + 33, t, 0xFFFFFF, 245);
+    if (v) { if (text_w(F_UI, v) <= maxw) text_r(F_UI, right, y + 33, v, vc, 238); else text_fit(F_UI, x + 18 + lw + 24, y + 33, v, maxw, vc, 238); }
+    if (chev) st_chev(x + w - 30, y + 26);
+}
+static void st_toggle(int rx, int ry, int on, int id) { set_toggle(SX(rx), SY(ry), on); hit(rx - 6, ry - 6, 64, 40, id, 0); }
+static void st_chips(int rx, int ry, int w, int h, int gap, const char *const *nm, int n, int sel, int id) {
+    int i;
+    for (i = 0; i < n; i++) { set_chip(SX(rx + i * (w + gap)), SY(ry), w, h, nm[i], sel == i); hit(rx + i * (w + gap), ry, w, h, id, i); }
+}
+static void st_btn(int rx, int ry, int w, int h, const char *t, int on, int id, int a) { set_chip(SX(rx), SY(ry), w, h, t, on); hit(rx, ry, w, h, id, a); }
+/* [-] value [+] */
+static void st_step(int rx, int ry, int lw, const char *lab, const char *val, int id) {
+    draw_text(F_UI, SX(rx), SY(ry + 27), lab, 0xFFFFFF, 245);
+    set_chip(SX(rx + lw), SY(ry), 44, 38, "-", 0); hit(rx + lw, ry, 44, 38, id, -1);
+    text_c(F_UI, SX(rx + lw + 44 + 34), SY(ry + 27), val, ui_acc, 250);
+    set_chip(SX(rx + lw + 112), SY(ry), 44, 38, "+", 0); hit(rx + lw + 112, ry, 44, 38, id, 1);
+}
+static void st_thumb(int x, int y, int i) {
+    int xx, yy;
+    if ((i == 0 && bw_night < H) || (i == 1 && bw_dune < H)) fill_rect(x, y, TW_, TH_, 0x1B1D23, 256);     /* preview not built yet */
+    else for (yy = 0; yy < TH_; yy++) for (xx = 0; xx < TW_; xx++) BACK[(y + yy) * W + x + xx] = THUMBS[i * TW_ * TH_ + yy * TW_ + xx];
+}
+static void st_title(const char *t) { draw_text(F_BIG, SX(CX0), SY(150), t, 0xFFFFFF, 250); }
+static void pg_icon(int i, int cx, int cy) {
+    u32 w = 0xFFFFFF, c = PGC[i];
+    rrect(cx - 16, cy - 16, 32, 32, 9, c, 256);
+    switch (i) {
+    case 0: line(cx - 9, cy + 1, cx, cy - 8, 2, w, 256); line(cx, cy - 8, cx + 9, cy + 1, 2, w, 256); rrect(cx - 6, cy + 1, 12, 9, 2, w, 256); break;
+    case 1: rrect(cx - 10, cy - 9, 20, 14, 3, w, 256); rrect(cx - 8, cy - 7, 16, 10, 2, c, 256); fill_rect(cx - 5, cy + 8, 10, 2, w, 256); break;
+    case 2: fill_rect(cx - 9, cy + 2, 5, 7, w, 256); fill_rect(cx - 2, cy - 3, 5, 12, w, 256); fill_rect(cx + 5, cy - 8, 5, 17, w, 256); break;
+    case 3: disc(cx, cy, 10, 0, w, w, 256); disc(cx - 4, cy - 3, 2, 0, c, c, 256); disc(cx + 4, cy - 3, 2, 0, c, c, 256); disc(cx, cy + 4, 2, 0, c, c, 256); break;
+    case 4: rrect(cx - 7, cy - 10, 14, 20, 7, w, 256); fill_rect(cx - 1, cy - 10, 2, 8, c, 256); break;
+    case 5: disc(cx, cy, 11, 8, w, w, 256); line(cx, cy, cx, cy - 6, 2, w, 256); line(cx, cy, cx + 5, cy + 2, 2, w, 256); break;
+    case 6: disc(cx, cy - 4, 5, 0, w, w, 256); rrect(cx - 9, cy + 3, 18, 9, 4, w, 256); break;
+    case 7: rrect(cx - 10, cy - 10, 20, 6, 2, w, 256); rrect(cx - 10, cy - 3, 20, 6, 2, w, 256); rrect(cx - 10, cy + 4, 20, 6, 2, w, 256); break;
+    case 8: disc(cx, cy + 1, 10, 7, w, w, 256); line(cx, cy - 11, cx, cy, 2, w, 256); break;
+    default: disc(cx, cy, 11, 8, w, w, 256); fill_rect(cx - 1, cy - 1, 3, 8, w, 256); fill_rect(cx - 1, cy - 7, 3, 3, w, 256); break;
     }
 }
-static void settings_commit(void) {                     /* Enter pressed in the name / password field */
+static void mspeed_str(char *v) { char n[12]; u2s(n, (u32)MSP[mspeed] * 5 / 10, 1); v[0] = 0; scat(v, n); scat(v, "."); u2s(n, (u32)MSP[mspeed] * 5 % 10, 1); scat(v, n); scat(v, "x"); }
+static const char *const AL_N[5] = { "Off", "1 min", "5 min", "10 min", "30 min" };
+static const char *const AO_N[5] = { "Never", "15 min", "30 min", "1 hour", "2 hours" };
+static const char *const AN_N[4] = { "Off", "Fast", "Normal", "Slow" };
+static void acc_name(char *hs, const char **acc, u32 *col) {
+    hyper_sig(hs);
+    *acc = starts(hs, "KVMK") ? "KVM (hardware speed)" : starts(hs, "TCGT") ? "TCG (slow software mode)" : starts(hs, "none") ? "unknown" : hs;
+    *col = starts(hs, "TCGT") ? 0xFF8A80 : 0x7CF29C;
+}
+static void hex4(char *o, u32 v) { static const char HX[] = "0123456789ABCDEF"; o[0] = HX[(v >> 12) & 15]; o[1] = HX[(v >> 8) & 15]; o[2] = HX[(v >> 4) & 15]; o[3] = HX[v & 15]; o[4] = 0; }
+static void fmt_mb(char *o, u32 bytes) { char n[12]; u32 t = (bytes >> 10) * 10u >> 10; u2s(n, t / 10, 1); o[0] = 0; scat(o, n); scat(o, "."); u2s(n, t % 10, 1); scat(o, n); scat(o, " MB"); }
+
+/* ---- page: Home ---- */
+static void pg_home(void) {
+    struct tm_ t; char ts[16], ap[4], ds[40], cpu[64], v[20]; int x = CX0, y = 170, i;
+    rtc_time(&t); time_str(&t, ts, ap); date_str(&t, ds); cpu_brand(cpu);
+    if (ap[0]) { scat(ts, " "); scat(ts, ap); }
+    st_card(SX(x), SY(y), CW, 96);
+    draw_logo(SX(x + 22), SY(y + 17), 52, 61, 256);
+    draw_text(F_BIG, SX(x + 96), SY(y + 46), "Nexora OS", 0xFFFFFF, 250);
+    text_fit(F_UI, SX(x + 96), SY(y + 78), cpu, 340, 0xAEB8BE, 235);
+    text_r(F_BIG, SX(x + CW - 22), SY(y + 46), ts, ui_acc, 250);
+    text_r(F_UI, SX(x + CW - 22), SY(y + 78), ds, 0xAEB8BE, 235);
+    y = 286;
+    st_card(SX(x), SY(y), 352, 204);
+    st_head(SX(x + 18), SY(y + 32), "Recommended settings");
+    mspeed_str(v);
+    st_row(SX(x), SY(y + 48), 352, "Wi-Fi", "No driver yet", 0xAEB8BE, 1); hit(x, y + 48, 352, 52, H_GOTO, 2);
+    st_sep(SX(x), SY(y + 100), 352);
+    st_row(SX(x), SY(y + 100), 352, "Mouse", v, ui_acc, 1); hit(x, y + 100, 352, 52, H_GOTO, 4);
+    st_sep(SX(x), SY(y + 152), 352);
+    st_row(SX(x), SY(y + 152), 352, "Lock screen", AL_N[autolock_lvl], ui_acc, 1); hit(x, y + 152, 352, 52, H_GOTO, 8);
+    st_card(SX(x + 368), SY(y), 352, 204);
+    st_head(SX(x + 386), SY(y + 32), "Quick settings");
+    draw_text(F_UI, SX(x + 386), SY(y + 81), "24-hour clock", 0xFFFFFF, 245); st_toggle(x + 368 + 352 - 70, y + 58, clock24, H_T24);
+    draw_text(F_UI, SX(x + 386), SY(y + 133), "Show widgets", 0xFFFFFF, 245);  st_toggle(x + 368 + 352 - 70, y + 110, show_w, H_TWID);
+    draw_text(F_UI, SX(x + 386), SY(y + 185), "App names", 0xFFFFFF, 245);     st_toggle(x + 368 + 352 - 70, y + 162, show_names, H_TNAMES);
+    y = 510;
+    st_card(SX(x), SY(y), CW, 130);
+    st_thumb(SX(x + 22), SY(y + 29), wp_choice);
+    st_head(SX(x + 176), SY(y + 40), "Wallpaper");
+    draw_text(F_UI, SX(x + 176), SY(y + 68), wp_name(wp_choice), 0xFFFFFF, 245);
+    for (i = 0; i < 6; i++) { int cx = x + 190 + i * 40, cy = y + 98; disc(SX(cx), SY(cy), 13, 0, ACC1[i], ACC1[i], 256); if (i == accent) disc(SX(cx), SY(cy), 17, 14, 0xFFFFFF, 0xFFFFFF, 256); hit(cx - 18, cy - 18, 36, 36, H_ACC, i); }
+    st_btn(x + CW - 212, y + 41, 190, 48, "Personalize", 0, H_GOTO, 3);
+}
+
+/* ---- page: System ---- */
+static void pg_system(void) {
+    char r[40], n[12], hs[16], cpu[64], up[20]; const char *acc; u32 acol; int x = CX0, y = 170;
+    st_card(SX(x), SY(y), CW, 156);
+    u2s(n, (u32)W, 1); r[0] = 0; scat(r, n); scat(r, " x "); u2s(n, (u32)H, 1); scat(r, n);
+    st_row(SX(x), SY(y), CW, "Resolution", r, 0xFFFFFF, 0); st_sep(SX(x), SY(y + 52), CW);
+    st_row(SX(x), SY(y + 52), CW, "Color depth", "32-bit", 0xFFFFFF, 0); st_sep(SX(x), SY(y + 104), CW);
+    st_row(SX(x), SY(y + 104), CW, "Wallpaper", wp_name(wp_choice), ui_acc, 0);
+    y = 346;
+    st_card(SX(x), SY(y), CW, 120);
+    draw_text(F_UI, SX(x + 18), SY(y + 33), "Animation speed", 0xFFFFFF, 245);
+    st_chips(x + 18, y + 56, 160, 42, 16, AN_N, 4, anim_lvl, H_ANIM);
+    y = 486;
+    acc_name(hs, &acc, &acol); cpu_brand(cpu);
+    u2s(n, ms_now() / 60000u, 1); up[0] = 0; scat(up, n); scat(up, " min");
+    st_card(SX(x), SY(y), CW, 156);
+    st_row(SX(x), SY(y), CW, "Running on", acc, acol, 0); st_sep(SX(x), SY(y + 52), CW);
+    st_row(SX(x), SY(y + 52), CW, "Processor", cpu, 0xFFFFFF, 0); st_sep(SX(x), SY(y + 104), CW);
+    st_row(SX(x), SY(y + 104), CW, "Uptime", up, 0xFFFFFF, 0);
+}
+
+/* ---- page: Network & internet (honest status: there is no network driver yet) ---- */
+static int net_done, net_ok; static u32 net_vid, net_did;
+static void pg_net(void) {
+    char id[12], nm[48]; const char *dn; int x = CX0, y = 170;
+    if (!net_done) { net_done = 1; net_ok = pci_net(&net_vid, &net_did); }
+    st_card(SX(x), SY(y), CW, 156);
+    st_row(SX(x), SY(y), CW, "Wi-Fi", "No driver yet", 0xFFB86B, 0); st_sep(SX(x), SY(y + 52), CW);
+    st_row(SX(x), SY(y + 52), CW, "Ethernet", net_ok ? "Adapter found, no driver yet" : "No adapter found", 0xFFB86B, 0); st_sep(SX(x), SY(y + 104), CW);
+    st_row(SX(x), SY(y + 104), CW, "Bluetooth", "No driver yet", 0xFFB86B, 0);
+    y = 372;
+    st_head(SX(x), SY(y), "Network adapter (PCI scan)");
+    y += 14;
+    st_card(SX(x), SY(y), CW, 156);
+    dn = "Unknown adapter";
+    if (net_ok) {
+        if (net_vid == 0x8086 && net_did == 0x100E) dn = "Intel 82540EM (e1000)";
+        else if (net_vid == 0x8086 && net_did == 0x10D3) dn = "Intel 82574L (e1000e)";
+        else if (net_vid == 0x10EC && net_did == 0x8139) dn = "Realtek RTL8139";
+        else if (net_vid == 0x1AF4) dn = "Virtio network";
+        hex4(id, net_vid); id[4] = ':'; hex4(id + 5, net_did);
+    } else { dn = "none"; id[0] = '-'; id[1] = 0; }
+    nm[0] = 0; scat(nm, dn);
+    st_row(SX(x), SY(y), CW, "Adapter", nm, 0xFFFFFF, 0); st_sep(SX(x), SY(y + 52), CW);
+    st_row(SX(x), SY(y + 52), CW, "PCI ID", id, 0xFFFFFF, 0); st_sep(SX(x), SY(y + 104), CW);
+    st_row(SX(x), SY(y + 104), CW, "IP address", "not connected", 0xAEB8BE, 0);
+    draw_text(F_UI, SX(x), SY(y + 196), "Internet needs a network driver. That is the next big project.", 0x8E99A2, 225);
+}
+
+/* ---- page: Personalization ---- */
+static const char *const WS_N[4] = { "Midnight", "Graphite", "Ink blue", "Plum" };
+static void pg_pers(void) {
+    int total = 2 + nwp, i, x = CX0;
+    draw_text(F_UI, SX(x), SY(188), "Wallpaper", 0xFFFFFF, 250);
+    text_r(F_UI, SX(x + CW), SY(188), wp_name(wp_choice), ui_acc, 250);
+    for (i = 0; i < total; i++) {
+        int tx = x + (i % 5) * 143 + 3, ty = 204 + (i / 5) * 88;
+        rrect(SX(tx - 3), SY(ty - 3), 134, 78, 9, i == wp_choice ? ui_acc : 0xFFFFFF, i == wp_choice ? 256 : 40);
+        st_thumb(SX(tx), SY(ty), i);
+        hit(tx - 3, ty - 3, 134, 78, H_WALL, i);
+    }
+    if (!nwp) draw_text(F_UI, SX(x), SY(394), "Put images in the wallpapers folder and run make to add more.", 0x8E99A2, 225);
+    draw_text(F_UI, SX(x), SY(430), "Accent color", 0xFFFFFF, 250);
+    for (i = 0; i < 6; i++) {
+        int cx = x + 22 + i * 62, cy = 466;
+        disc(SX(cx), SY(cy), 20, 0, ACC1[i], ACC1[i], 256);
+        if (i == accent) disc(SX(cx), SY(cy), 26, 22, 0xFFFFFF, 0xFFFFFF, 256);
+        hit(cx - 28, cy - 28, 56, 56, H_ACC, i);
+    }
+    draw_text(F_UI, SX(x), SY(534), "Window style", 0xFFFFFF, 250);
+    st_chips(x, 546, 168, 40, 16, WS_N, 4, win_theme, H_THEME);
+    draw_text(F_UI, SX(x), SY(626), "Glass windows", 0xFFFFFF, 245);  st_toggle(x + 190, 608, win_glass, H_TGLASSW);
+    draw_text(F_UI, SX(x + 290), SY(626), "App names", 0xFFFFFF, 245); st_toggle(x + 430, 608, show_names, H_TNAMES);
+    draw_text(F_UI, SX(x + 520), SY(626), "Widgets", 0xFFFFFF, 245);   st_toggle(x + 640, 608, show_w, H_TWID);
+}
+
+/* ---- page: Devices (mouse + keyboard) ---- */
+static const char *const KR_N[4] = { "Slow", "Normal", "Fast", "Max" };
+static const char *const KD_N[3] = { "Short", "Mid", "Long" };
+static void pg_dev(void) {
+    char v[16], n[12]; int x = CX0;
+    mspeed_str(v);
+    draw_text(F_UI, SX(x), SY(188), "Mouse speed", 0xFFFFFF, 250); text_r(F_UI, SX(x + 700), SY(188), v, ui_acc, 250);
+    set_slider(SX(x + 10), SY(206), 680, mspeed, "Slow", "Fast"); hit(x - 6, 190, 712, 56, H_MSL, 0);
+    u2s(n, (u32)CSC[cur_level], 1); v[0] = 0; scat(v, n); scat(v, "%");
+    draw_text(F_UI, SX(x), SY(286), "Cursor size", 0xFFFFFF, 250); text_r(F_UI, SX(x + 700), SY(286), v, ui_acc, 250);
+    set_slider(SX(x + 10), SY(304), 680, cur_level, "Small", "Big"); hit(x - 6, 288, 712, 56, H_CSL, 0);
+    draw_text(F_UI, SX(x + 470), SY(402), "Preview", 0x8E99A2, 225); draw_cursor_sample(SX(x + 560), SY(380));
+    draw_text(F_UI, SX(x), SY(402), "Pointer acceleration", 0xFFFFFF, 245); st_toggle(x + 250, 384, accel_on, H_TACCEL);
+    fill_rect(SX(x), SY(430), CW, 1, 0xFFFFFF, 30);
+    draw_text(F_UI, SX(x), SY(468), "Keyboard repeat speed", 0xFFFFFF, 250);
+    st_chips(x, 482, 96, 38, 10, KR_N, 4, kb_rate, H_KRATE);
+    draw_text(F_UI, SX(x + 480), SY(468), "Delay", 0xFFFFFF, 250);
+    { int i; for (i = 0; i < 3; i++) { set_chip(SX(x + 480 + i * 82), SY(482), 76, 38, KD_N[i], kb_delay == i); hit(x + 480 + i * 82, 482, 76, 38, H_KDELAY, i); } }
+    draw_text(F_UI, SX(x), SY(562), "Test your keyboard", 0xAEB8BE, 235);
+    set_field(SX(x), SY(574), CW, 52, set_edit == 4); hit(x, 574, CW, 52, H_TEST, 0);
+    if (set_edit == 4) { int w = text_w(F_UI, edbuf); draw_text(F_UI, SX(x + 18), SY(608), edbuf, 0xFFFFFF, 250); fill_rect(SX(x + 20 + w), SY(588), 2, 24, 0xFFFFFF, 230); }
+    else draw_text(F_UI, SX(x + 18), SY(608), "Click here and type", 0x6C7A84, 230);
+}
+
+/* ---- page: Time & language ---- */
+static void pg_time(void) {
+    struct tm_ t; char ts[16], ap[4], ds[40], a[12], b[12], c[12]; int x = CX0, i;
+    rtc_time(&t); time_str(&t, ts, ap); date_str(&t, ds);
+    draw_text(F_UI, SX(x), SY(188), "Time zone", 0xFFFFFF, 250);
+    text_r(F_UI, SX(x + CW), SY(188), "PC clock is read as UTC", 0x6C7A84, 220);
+    for (i = 0; i < 16; i++) {
+        int cx = x + (i % 4) * 182, cy = 202 + (i / 4) * 46;
+        set_chip(SX(cx), SY(cy), 174, 38, TZS[i].n, tz_idx == i); hit(cx, cy, 174, 38, H_TZ, i);
+    }
+    { int ex = draw_text(F_BIG, SX(x), SY(430), ts, ui_acc, 250); if (ap[0]) draw_text(F_UI, ex + 8, SY(430), ap, ui_acc, 250); }
+    { char yr[8]; u2s(yr, (u32)t.year, 1); scat(ds, " "); scat(ds, yr); }
+    text_r(F_UI, SX(x + CW), SY(428), ds, 0xAEB8BE, 240);
+    fill_rect(SX(x), SY(448), CW, 1, 0xFFFFFF, 30);
+    draw_text(F_UI, SX(x), SY(480), "Set date", 0xAEB8BE, 235);
+    u2s(a, (u32)t.day, 1); { const char *mn = MONTHS[t.mon - 1]; b[0] = mn[0]; b[1] = mn[1]; b[2] = mn[2]; b[3] = 0; } u2s(c, (u32)t.year, 1);
+    st_step(x, 494, 50, "Day", a, H_DAY);
+    st_step(x + 236, 494, 76, "Month", b, H_MON);
+    st_step(x + 504, 494, 52, "Year", c, H_YEAR);
+    draw_text(F_UI, SX(x), SY(572), "Set time", 0xAEB8BE, 235);
+    u2s(a, (u32)t.h, 2); u2s(b, (u32)t.m, 2);
+    st_step(x, 586, 56, "Hour", a, H_HOUR);
+    st_step(x + 236, 586, 84, "Minute", b, H_MIN);
+    draw_text(F_UI, SX(x + 536), SY(613), "24-hour", 0xFFFFFF, 245); st_toggle(x + 660, 596, clock24, H_T24);
+}
+
+/* ---- page: Accounts ---- */
+static void pg_acc(void) {
+    int x = CX0, k;
+    st_card(SX(x), SY(170), CW, 96);
+    disc(SX(x + 56), SY(218), 30, 0, 0x4FA3FF, 0x2B6BE0, 256);
+    disc(SX(x + 56), SY(210), 9, 0, 0xFFFFFF, 0xFFFFFF, 256); rrect(SX(x + 42), SY(222), 28, 16, 8, 0xFFFFFF, 256);
+    text_fit(F_BIG, SX(x + 108), SY(210), uname, 480, 0xFFFFFF, 250);
+    draw_text(F_UI, SX(x + 108), SY(244), "Local account", 0xAEB8BE, 235);
+    draw_text(F_UI, SX(x), SY(310), "Display name", 0xAEB8BE, 235);
+    set_field(SX(x), SY(322), 520, 52, set_edit == 1); hit(x, 322, 520, 52, H_NAME, 0);
+    draw_text(F_UI, SX(x + 18), SY(356), set_edit == 1 ? edbuf : uname, 0xFFFFFF, 250);
+    if (set_edit == 1) { int w = text_w(F_UI, edbuf); fill_rect(SX(x + 20 + w), SY(336), 2, 24, 0xFFFFFF, 230); }
+    st_btn(x + 540, 322, 150, 52, set_edit == 1 ? "Save" : "Edit", set_edit == 1, H_NAMEB, 0);
+    draw_text(F_UI, SX(x), SY(414), "Password", 0xAEB8BE, 235);
+    set_field(SX(x), SY(426), 520, 52, set_edit == 2); hit(x, 426, 520, 52, H_PASS, 0);
+    { const char *pw = set_edit == 2 ? edbuf : upass; int len = (int)slen(pw), vis = len > 16 ? 16 : len;
+      for (k = 0; k < vis; k++) diamond(SX(x + 34 + k * 26), SY(452), 8, 0xFFFFFF, 256); }
+    st_btn(x + 540, 426, 150, 52, set_edit == 2 ? "Save" : "Change", set_edit == 2, H_PASSB, 0);
+    draw_text(F_UI, SX(x), SY(526), set_edit == 2 ? "Type a new password (4+ characters), then Enter" : set_edit == 1 ? "Type a name, then Enter" : set_msg, ui_acc, 235);
+}
+
+/* ---- page: Storage ---- */
+static void pg_stor(void) {
+    char a[24], b[24], c[24], n[12]; int x = CX0, y = 170, bw = CW - 36, ws, ss;
+    u32 sys_b = (ST_LBA + 1u) * 512u, wp_b = nwp ? (1u + 8u * 64u + (u32)nwp * (wp_ver == 2 ? 12150u : 2112u)) * 512u : 0u;
+    u32 tot_b = disk_mb ? disk_mb * 1048576u : 0u, used_b = sys_b + wp_b;
+    st_card(SX(x), SY(y), CW, 120);
+    if (disk_mb) { u2s(n, disk_mb, 1); a[0] = 0; scat(a, n); scat(a, " MB disk"); } else { a[0] = 0; scat(a, "Disk not found"); }
+    draw_text(F_BIG, SX(x + 18), SY(y + 48), a, 0xFFFFFF, 250);
+    rrect(SX(x + 18), SY(y + 70), bw, 22, 11, 0xFFFFFF, 40);
+    if (tot_b && used_b < tot_b) {
+        ss = (int)((sys_b >> 10) * (u32)bw / (tot_b >> 10)); ws = (int)((wp_b >> 10) * (u32)bw / (tot_b >> 10));
+        if (ss < 6) ss = 6;
+        rrect(SX(x + 18), SY(y + 70), ss + ws, 22, 11, 0xFF7AA8, ws ? 256 : 0);
+        rrect(SX(x + 18), SY(y + 70), ss, 22, 11, ui_acc, 256);
+    }
+    fmt_mb(a, sys_b); fmt_mb(b, wp_b); c[0] = 0;
+    if (tot_b > used_b) fmt_mb(c, tot_b - used_b); else scat(c, "-");
+    disc(SX(x + 24), SY(y + 106), 6, 0, ui_acc, ui_acc, 256);  draw_text(F_UI, SX(x + 38), SY(y + 114), "System", 0xAEB8BE, 235);
+    disc(SX(x + 170), SY(y + 106), 6, 0, 0xFF7AA8, 0xFF7AA8, 256); draw_text(F_UI, SX(x + 184), SY(y + 114), "Wallpapers", 0xAEB8BE, 235);
+    y = 310;
+    st_card(SX(x), SY(y), CW, 208);
+    st_row(SX(x), SY(y), CW, "System files", a, 0xFFFFFF, 0); st_sep(SX(x), SY(y + 52), CW);
+    st_row(SX(x), SY(y + 52), CW, "Photo wallpapers", b, 0xFFFFFF, 0); st_sep(SX(x), SY(y + 104), CW);
+    st_row(SX(x), SY(y + 104), CW, "Free space", c, 0x7CF29C, 0); st_sep(SX(x), SY(y + 156), CW);
+    st_row(SX(x), SY(y + 156), CW, "Saved settings", save_state > 0 ? "Saved on disk" : save_state < 0 ? "Not saved (no disk)" : "Not saved yet", save_state > 0 ? 0x7CF29C : 0xFF8A80, 0);
+    draw_text(F_UI, SX(x), SY(y + 250), "File storage arrives with the real file system.", 0x8E99A2, 225);
+}
+
+/* ---- page: Power & lock ---- */
+static void pg_power(void) {
+    int x = CX0;
+    st_card(SX(x), SY(170), CW, 120);
+    draw_text(F_UI, SX(x + 18), SY(203), "Lock the screen after", 0xFFFFFF, 245);
+    st_chips(x + 18, 222, 130, 42, 12, AL_N, 5, autolock_lvl, H_ALOCK);
+    st_card(SX(x), SY(310), CW, 120);
+    draw_text(F_UI, SX(x + 18), SY(343), "Shut down automatically after being idle", 0xFFFFFF, 245);
+    st_chips(x + 18, 362, 130, 42, 12, AO_N, 5, autooff_lvl, H_AOFF);
+    st_btn(x, 470, 220, 56, "Lock screen", 0, H_LOCK, 0);
+    st_btn(x + 250, 470, 220, 56, "Restart", 0, H_RESTART, 0);
+    st_btn(x + 500, 470, 220, 56, "Shut down", 0, H_OFF, 0);
+}
+
+/* ---- page: About ---- */
+static void pg_about(void) {
+    char cpu[64], hs[16], r[40], d[24], n[12], v[16]; const char *acc; u32 acol; int x = CX0, y = 262;
+    static const char *const LB[5] = { "Processor", "Display", "Disk", "Running on", "Uptime" };
+    draw_logo(SX(x), SY(166), 72, 84, 256);
+    draw_text(F_BIG, SX(x + 100), SY(206), "Nexora OS", 0xFFFFFF, 250);
+    draw_text(F_UI, SX(x + 100), SY(238), "Version 1.0", 0xAEB8BE, 230);
+    cpu_brand(cpu); acc_name(hs, &acc, &acol);
+    u2s(n, (u32)W, 1); r[0] = 0; scat(r, n); scat(r, " x "); u2s(n, (u32)H, 1); scat(r, n);
+    if (disk_mb) { u2s(n, disk_mb, 1); d[0] = 0; scat(d, n); scat(d, " MB"); } else { d[0] = 0; scat(d, "not found"); }
+    u2s(n, ms_now() / 60000u, 1); v[0] = 0; scat(v, n); scat(v, " min");
+    st_card(SX(x), SY(y), CW, 260);
+    st_row(SX(x), SY(y), CW, LB[0], cpu, 0xFFFFFF, 0); st_sep(SX(x), SY(y + 52), CW);
+    st_row(SX(x), SY(y + 52), CW, LB[1], r, 0xFFFFFF, 0); st_sep(SX(x), SY(y + 104), CW);
+    st_row(SX(x), SY(y + 104), CW, LB[2], d, 0xFFFFFF, 0); st_sep(SX(x), SY(y + 156), CW);
+    st_row(SX(x), SY(y + 156), CW, LB[3], acc, acol, 0); st_sep(SX(x), SY(y + 208), CW);
+    st_row(SX(x), SY(y + 208), CW, LB[4], v, 0xFFFFFF, 0);
+    st_btn(x, 560, 300, 52, reset_armed ? "Click again to confirm" : "Reset all settings", reset_armed, H_RESET, 0);
+}
+
+static void app_settings(void) {
+    int i, sr[6], ns = 0;
+    nhit = 0;
+    if (save_state > 0) text_r(F_UI, SX(AW - 120), SY(30), "Saved to disk", 0x7CF29C, 230);
+    else if (save_state < 0) text_r(F_UI, SX(AW - 120), SY(30), "Not saved (no disk)", 0xFF8A80, 230);
+    /* sidebar: profile + pages */
+    disc(SX(40), SY(86), 22, 0, 0x4FA3FF, 0x2B6BE0, 256);
+    disc(SX(40), SY(80), 6, 0, 0xFFFFFF, 0xFFFFFF, 256); rrect(SX(30), SY(88), 20, 12, 6, 0xFFFFFF, 256);
+    text_fit(F_UI, SX(74), SY(84), uname, 150, 0xFFFFFF, 250);
+    draw_text(F_UI, SX(74), SY(106), "Local account", 0x8E99A2, 225);
+    for (i = 0; i < NPG; i++) {
+        int y = 124 + i * 50;
+        if (i == set_tab) { rrect(SX(12), SY(y), 228, 44, 10, 0xFFFFFF, 26); rrect(SX(12), SY(y + 11), 4, 22, 2, ui_acc, 256); }
+        pg_icon(i, SX(44), SY(y + 22));
+        draw_text(F_UI, SX(70), SY(y + 30), PGN[i], 0xFFFFFF, i == set_tab ? 255 : 215);
+        hit(12, y, 228, 44, H_PAGE, i);
+    }
+    fill_rect(SX(250), SY(56), 1, AH - 72, 0xFFFFFF, 26);
+    /* search */
+    set_field(SX(CX0), SY(56), CW, 42, set_edit == 3); hit(CX0, 56, CW, 42, H_SEARCH, 0);
+    disc(SX(CX0 + 20), SY(75), 8, 6, 0x8E99A2, 0x8E99A2, 240); line(SX(CX0 + 26), SY(81), SX(CX0 + 31), SY(86), 2, 0x8E99A2, 240);
+    if (set_edit == 3) { int w = text_w(F_UI, edbuf); draw_text(F_UI, SX(CX0 + 44), SY(85), edbuf, 0xFFFFFF, 250); fill_rect(SX(CX0 + 46 + w), SY(66), 2, 22, 0xFFFFFF, 230); }
+    else draw_text(F_UI, SX(CX0 + 44), SY(85), "Find a setting", 0x6C7A84, 230);
+    /* the page */
+    st_title(PGN[set_tab]);
+    switch (set_tab) {
+    case 0: pg_home(); break;
+    case 1: pg_system(); break;
+    case 2: pg_net(); break;
+    case 3: pg_pers(); break;
+    case 4: pg_dev(); break;
+    case 5: pg_time(); break;
+    case 6: pg_acc(); break;
+    case 7: pg_stor(); break;
+    case 8: pg_power(); break;
+    default: pg_about(); break;
+    }
+    /* search results drop down over the page */
+    if (set_edit == 3 && edn > 0) {
+        ns = srch_find(sr, 6);
+        rrect(SX(CX0), SY(104), CW, (ns ? ns : 1) * 44 + 16, 14, ACC2[accent], 90);
+        rrect(SX(CX0 + 1), SY(105), CW - 2, (ns ? ns : 1) * 44 + 14, 13, mix(th_bg(), 0x000000, 40), 252);
+        hit(CX0, 104, CW, (ns ? ns : 1) * 44 + 16, H_NONE, 0);
+        if (!ns) draw_text(F_UI, SX(CX0 + 20), SY(142), "No settings found", 0x8E99A2, 235);
+        for (i = 0; i < ns; i++) {
+            int y = 112 + i * 44;
+            draw_text(F_UI, SX(CX0 + 20), SY(y + 29), SRCH[sr[i]].n, 0xFFFFFF, 248);
+            text_r(F_UI, SX(CX0 + CW - 20), SY(y + 29), PGN[SRCH[sr[i]].pg], 0x8E99A2, 230);
+            hit(CX0 + 6, y, CW - 12, 44, H_SRES, SRCH[sr[i]].pg);
+        }
+    }
+}
+static void settings_commit(void) {                     /* Enter pressed in a text field */
     int i;
     if (set_edit == 1) {
         if (edn > 0) { for (i = 0; i <= edn; i++) uname[i] = edbuf[i]; set_msg = "Name saved"; st_dirty = 1; }
@@ -1947,48 +2311,73 @@ static void settings_commit(void) {                     /* Enter pressed in the 
     } else if (set_edit == 2) {
         if (edn >= 4) { for (i = 0; i <= edn; i++) upass[i] = edbuf[i]; set_msg = "Password changed"; st_dirty = 1; set_edit = 0; }
         else set_msg = "Password needs at least 4 characters";
-    }
+    } else if (set_edit == 3) {                          /* Enter in the search box opens the first result */
+        int sr[6]; if (srch_find(sr, 6) > 0) { set_tab = SRCH[sr[0]].pg; set_edit = 0; set_msg = ""; reset_armed = 0; }
+    } else if (set_edit == 4) { edn = 0; edbuf[0] = 0; }
+}
+static void st_page(int p) { set_tab = p; set_edit = 0; set_msg = ""; reset_armed = 0; }
+static void rtc_step(int id, int d) {                    /* date / time steppers */
+    struct tm_ t; int y, mo, dd, h, m;
+    rtc_time(&t); y = t.year; mo = t.mon; dd = t.day; h = t.h; m = t.m;
+    if (id == H_DAY) { int n = dim(y, mo); dd = (dd - 1 + d + n) % n + 1; }
+    else if (id == H_MON) { mo = (mo - 1 + d + 12) % 12 + 1; if (dd > dim(y, mo)) dd = dim(y, mo); }
+    else if (id == H_YEAR) { y += d; if (y < 2000) y = 2099; if (y > 2099) y = 2000; if (dd > dim(y, mo)) dd = dim(y, mo); }
+    else if (id == H_HOUR) h = (h + d + 24) % 24;
+    else m = (m + d + 60) % 60;
+    rtc_set_local(y, mo, dd, h, m);
 }
 static void settings_click(int rx, int ry) {
-    int i;
-    if (ry >= 54 && ry < 90) { for (i = 0; i < NTAB; i++) if (rx >= TAB_X(i) && rx < TAB_X(i) + 138) { set_tab = i; set_edit = 0; set_msg = ""; reset_armed = 0; dyn_redraw(); } return; }
-    if (!(set_tab == 4 && inrect(rx, ry, 40, 450, 280, 48))) reset_armed = 0;
-    if (set_tab == 0) {
-        if (ry >= WT_Y && ry < WT_Y + 2 * 88 && rx >= WT_X && rx < WT_X + 5 * 143) {
-            int c = (rx - WT_X) / 143, r = (ry - WT_Y) / 88, k = r * 5 + c;
-            if ((rx - WT_X) % 143 < 128 && (ry - WT_Y) % 88 < 72 && k < 2 + nwp && k != wp_choice) {
-                if (k >= 2 || (k == 0 && bw_night < H) || (k == 1 && bw_dune < H)) loading_toast("Loading wallpaper...");
-                wp_select(k); st_dirty = 1; refresh_all();
-            }
-        } else if (ry >= 374 && ry < 434) {
-            for (i = 0; i < 6; i++) { int dx = rx - (60 + i * 64), dy = ry - 404; if (dx * dx + dy * dy <= 26 * 26 && i != accent) { accent = i; st_dirty = 1; refresh_all(); } }
-        } else if (inrect(rx, ry, 244, 458, 64, 40)) { show_names ^= 1; st_dirty = 1; dyn_redraw(); }
-        else if (inrect(rx, ry, 554, 458, 64, 40)) { show_w ^= 1; st_dirty = 1; refresh_all(); }
-    } else if (set_tab == 1) {
-        if (ry >= 146 && ry < 206 && rx >= 16 && rx <= 764) { int v = ((rx - 40) * 4 + 350) / 700; if (v < 0) v = 0; if (v > 4) v = 4; mspeed = v; st_dirty = 1; dyn_redraw(); }
-        else if (ry >= 276 && ry < 336 && rx >= 16 && rx <= 764) { int v = ((rx - 40) * 4 + 350) / 700; if (v < 0) v = 0; if (v > 4) v = 4; if (v != cur_level) { cur_level = v; st_dirty = 1; cursor_resize(); } dyn_redraw(); }
-        else if (inrect(rx, ry, 294, 464, 64, 40)) { accel_on ^= 1; st_dirty = 1; dyn_redraw(); }
-    } else if (set_tab == 2) {
-        struct tm_ t; rtc_time(&t);
-        if (inrect(rx, ry, 140, 240, 52, 40)) { rtc_set_hm((t.h + 23) % 24, t.m); refresh_all(); }
-        else if (inrect(rx, ry, 260, 240, 52, 40)) { rtc_set_hm((t.h + 1) % 24, t.m); refresh_all(); }
-        else if (inrect(rx, ry, 540, 240, 52, 40)) { rtc_set_hm(t.h, (t.m + 59) % 60); refresh_all(); }
-        else if (inrect(rx, ry, 660, 240, 52, 40)) { rtc_set_hm(t.h, (t.m + 1) % 60); refresh_all(); }
-        else if (inrect(rx, ry, 224, 322, 64, 40)) { clock24 ^= 1; st_dirty = 1; refresh_all(); }
-        else if (ry >= 416 && ry < 456) { for (i = 0; i < 5; i++) if (rx >= 40 + i * 130 && rx < 160 + i * 130) { autolock_lvl = i; st_dirty = 1; last_input = ms_now(); dyn_redraw(); } }
-    } else if (set_tab == 3) {
-        if (inrect(rx, ry, 40, 152, 500, 48)) { if (set_edit == 1 && rx >= 420) settings_commit(); else if (set_edit != 1) { set_edit = 1; for (i = 0; uname[i]; i++) edbuf[i] = uname[i]; edbuf[i] = 0; edn = i; set_msg = ""; } dyn_redraw(); }
-        else if (inrect(rx, ry, 40, 248, 500, 48)) { if (set_edit == 2 && rx >= 420) settings_commit(); else if (set_edit != 2) { set_edit = 2; edbuf[0] = 0; edn = 0; set_msg = ""; } dyn_redraw(); }
-        else if (ry >= 384 && ry < 424) { for (i = 0; i < 4; i++) if (rx >= 40 + i * 130 && rx < 160 + i * 130) { anim_lvl = i; st_dirty = 1; dyn_redraw(); } }
-        else if (inrect(rx, ry, 40, 446, 180, 52)) want_lock = 1;
-        else if (inrect(rx, ry, 236, 446, 180, 52)) power_restart();
-        else if (inrect(rx, ry, 432, 446, 180, 52)) power_off();
-    } else {
-        if (inrect(rx, ry, 40, 450, 280, 48)) { if (!reset_armed) { reset_armed = 1; dyn_redraw(); } else { reset_armed = 0; settings_reset(); } }
+    int i, id = H_NONE, a = 0, hx = 0, found = 0;
+    for (i = nhit - 1; i >= 0; i--) if (inrect(rx, ry, hits[i].x, hits[i].y, hits[i].w, hits[i].h)) { id = hits[i].id; a = hits[i].a; hx = hits[i].x; found = 1; break; }
+    if ((set_edit == 3 || set_edit == 4) && id != H_SEARCH && id != H_TEST && !(set_edit == 3 && found && id == H_NONE)) set_edit = 0;
+    if (id != H_RESET) reset_armed = 0;
+    switch (id) {
+    case H_PAGE: case H_GOTO: case H_SRES: st_page(a); break;
+    case H_SEARCH: if (set_edit != 3) { set_edit = 3; edbuf[0] = 0; edn = 0; } break;
+    case H_T24: clock24 ^= 1; st_dirty = 1; refresh_all(); return;
+    case H_TWID: show_w ^= 1; st_dirty = 1; refresh_all(); return;
+    case H_TNAMES: show_names ^= 1; st_dirty = 1; break;
+    case H_TGLASSW: win_glass ^= 1; st_dirty = 1; break;
+    case H_TACCEL: accel_on ^= 1; st_dirty = 1; break;
+    case H_WALL:
+        if (a != wp_choice) {
+            if (a >= 2 || (a == 0 && bw_night < H) || (a == 1 && bw_dune < H)) loading_toast("Loading wallpaper...");
+            wp_select(a); st_dirty = 1; refresh_all(); return;
+        }
+        break;
+    case H_ACC: if (a != accent) { accent = a; st_dirty = 1; refresh_all(); return; } break;
+    case H_THEME: win_theme = a; st_dirty = 1; break;
+    case H_ANIM: anim_lvl = a; st_dirty = 1; break;
+    case H_MSL: case H_CSL: {
+        int v = ((rx - (hx + 16)) * 4 + 340) / 680;
+        if (v < 0) v = 0; if (v > 4) v = 4;
+        if (id == H_MSL) mspeed = v; else if (v != cur_level) { cur_level = v; cursor_resize(); }
+        st_dirty = 1; break; }
+    case H_KRATE: kb_rate = a; st_dirty = 1; kbd_apply(); break;
+    case H_KDELAY: kb_delay = a; st_dirty = 1; kbd_apply(); break;
+    case H_TEST: if (set_edit != 4) { set_edit = 4; edbuf[0] = 0; edn = 0; } break;
+    case H_TZ: tz_idx = a; st_dirty = 1; refresh_all(); return;
+    case H_DAY: case H_MON: case H_YEAR: case H_HOUR: case H_MIN: rtc_step(id, a); refresh_all(); return;
+    case H_NAME: case H_NAMEB:
+        if (set_edit == 1 && id == H_NAMEB) settings_commit();
+        else if (set_edit != 1) { set_edit = 1; for (i = 0; uname[i]; i++) edbuf[i] = uname[i]; edbuf[i] = 0; edn = i; set_msg = ""; }
+        break;
+    case H_PASS: case H_PASSB:
+        if (set_edit == 2 && id == H_PASSB) settings_commit();
+        else if (set_edit != 2) { set_edit = 2; edbuf[0] = 0; edn = 0; set_msg = ""; }
+        break;
+    case H_ALOCK: autolock_lvl = a; st_dirty = 1; last_input = ms_now(); break;
+    case H_AOFF: autooff_lvl = a; st_dirty = 1; last_input = ms_now(); break;
+    case H_LOCK: want_lock = 1; return;
+    case H_RESTART: power_restart(); return;
+    case H_OFF: power_off(); return;
+    case H_RESET: if (!reset_armed) reset_armed = 1; else { reset_armed = 0; settings_reset(); return; } break;
+    default: break;
     }
+    dyn_redraw();
 }
 static void draw_app(void) {
-    win_frame(ax, ay, AW, AH, APPN[open_app], 256);
+    win_frame(ax, ay, AW, AH, APPN[open_app], win_glass ? 238 : 256);
     switch (open_app) {
     case 0: app_explorer(); break;
     case 1: app_notepad(); break;
@@ -2041,6 +2430,7 @@ static void dyn_redraw_ex(int anim_app, int anim_menu) {
     if (anim_app) {                                  /* remember how the window area looks now */
         if (open_app >= 0) { ar_x = ax; ar_y = ay; } else if (dr_w) { ar_x = dr_x; ar_y = dr_y; } else anim_app = 0;
         if (ar_x < 0 || ar_y < 0 || ar_x + ar_w > W || ar_y + ar_h > H) anim_app = 0;
+        if (dr_w && (dr_w != ar_w || dr_h != ar_h)) anim_app = 0;      /* window changes size (Settings <-> other app): no fade, just redraw */
     }
     if (anim_menu && (mx_ < 0 || my_ < 0 || mx_ + mw_ > W || my_ + mh_ > H)) anim_menu = 0;
     if (anim_app)  for (j = 0; j < ar_h; j++) memcpy(sv_app + (u32)j * (u32)ar_w, BACK + (u32)(ar_y + j) * (u32)W + (u32)ar_x, (unsigned)ar_w * 4);
@@ -2048,13 +2438,13 @@ static void dyn_redraw_ex(int anim_app, int anim_menu) {
     restore_desk(mx_, my_, mw_, mh_);
     restore_desk(lx, ly, lw, lh);
     restore_desk(tx - 4, ty - 4, tw + 8, th + 8);
-    if (dr_w) restore_desk(dr_x, dr_y, dr_w, AH);
+    if (dr_w) restore_desk(dr_x, dr_y, dr_w, dr_h);
     if (open_app >= 0) restore_desk(ax, ay, AW, AH);
     draw_dyn_layers();
     if (!anim_menu) present(mx_, my_, mw_, mh_);
     present(lx, ly, lw, lh);
     present(tx - 4, ty - 4, tw + 8, th + 8);
-    if (dr_w && !anim_app) present(dr_x, dr_y, dr_w, AH);
+    if (dr_w && !anim_app) present(dr_x, dr_y, dr_w, dr_h);
     if (open_app >= 0 && !anim_app) present(ax, ay, AW, AH);
     if (anim_app || anim_menu) {                     /* ease-out fade, about 170 ms */
         u32 t0 = ms_now(), e;
@@ -2068,7 +2458,7 @@ static void dyn_redraw_ex(int anim_app, int anim_menu) {
         if (anim_app)  present(ar_x, ar_y, ar_w, ar_h);
         if (anim_menu) present(mx_, my_, mw_, mh_);
     }
-    if (open_app >= 0) { dr_x = ax; dr_y = ay; dr_w = AW; } else dr_w = 0;
+    if (open_app >= 0) { dr_x = ax; dr_y = ay; dr_w = AW; dr_h = AH; } else dr_w = 0;
     cursor_draw();
 }
 static void dyn_redraw(void) { dyn_redraw_ex(0, 0); }
@@ -2101,15 +2491,15 @@ static void dyn_redraw_part(int parts) {
         }
     }
     cv = BACK; ui_dark = 1; ui_acc = ACC1[accent];
-    if ((parts & 8) && dr_w) restore_desk(dr_x, dr_y, dr_w, AH);
+    if ((parts & 8) && dr_w) restore_desk(dr_x, dr_y, dr_w, dr_h);
     for (L = 0; L < 4; L++) if (dirty & (1 << L)) { layer_rect(L, &x, &y, &w, &h); restore_desk(x, y, w, h); }
     if ((dirty & 1) && menu_open) draw_menu();
     if (dirty & 2) draw_logo_btn();
     if (dirty & 4) draw_taskbar();
     if ((dirty & 8) && open_app >= 0) draw_app();
-    if ((parts & 8) && dr_w) present(dr_x, dr_y, dr_w, AH);
+    if ((parts & 8) && dr_w) present(dr_x, dr_y, dr_w, dr_h);
     for (L = 0; L < 4; L++) if (dirty & (1 << L)) { layer_rect(L, &x, &y, &w, &h); present(x, y, w, h); }
-    if (open_app >= 0) { dr_x = ax; dr_y = ay; dr_w = AW; } else dr_w = 0;
+    if (open_app >= 0) { dr_x = ax; dr_y = ay; dr_w = AW; dr_h = AH; } else dr_w = 0;
     pf_redraw = ms_now() - rd0;
     cursor_draw();
 }
@@ -2117,14 +2507,18 @@ static void scene_full(void) {
     memcpy(BACK, SCR, (unsigned)W * H * 4);
     draw_dyn_layers();
     present(0, 0, W, H);
-    if (open_app >= 0) { dr_x = ax; dr_y = ay; dr_w = AW; } else dr_w = 0;
+    if (open_app >= 0) { dr_x = ax; dr_y = ay; dr_w = AW; dr_h = AH; } else dr_w = 0;
     cursor_draw();
 }
 static void refresh_all(void) { build_desk(); memcpy(SCR, BACK, (unsigned)W * H * 4); scene_full(); }
 
 /* ---- actions ---- */
 static void launch(int i) {
-    if (open_app < 0) { ax = (W - AW) / 2; ay = 110; }
+    int first = open_app < 0;
+    aw_ = i == 4 ? 1000 : 780; ah_ = i == 4 ? 680 : 520;
+    if (first) { ax = (W - AW) / 2; ay = i == 4 ? 80 : 110; }
+    if (ax + AW > W) ax = W - AW; if (ax < 0) ax = 0;
+    if (ay + AH > H - 8) ay = H - AH - 8; if (ay < 52) ay = 52;
     { int mo = menu_open; open_app = i; menu_open = 0; sfocus = 0; sn = 0; sbuf[0] = 0; dyn_redraw_ex(1, mo); }
 }
 static void show_desktop(void) { int mo = menu_open; open_app = -1; menu_open = 0; sfocus = 0; dyn_redraw_ex(1, mo); }
@@ -2301,6 +2695,7 @@ static void desktop_screen(void) {
         if (mx != cur_x || my != cur_y) { on_move(); cursor_update(); pf_mv++; last_input = ms_now(); }
         if (mclick) { mclick = 0; last_input = ms_now(); desk_click(mx, my); SNAP("click"); }
         if (autolock_lvl && ms_now() - last_input > (u32)ALK[autolock_lvl] * 60000u) return;      /* idle -> lock */
+        if (autooff_lvl && ms_now() - last_input > (u32)ALO[autooff_lvl] * 60000u) power_off();
         if (perf_on && ms_now() >= pf_next) { pf_next = ms_now() + 1000; perf_draw(); pf_max = 0; pf_mv = 0; }
         if (st_dirty && !(mbtn & 1)) { st_dirty = 0; settings_save(); }
         if (pend && ms_now() - ldm >= 16) { int p = pend_parts; pend = 0; pend_parts = 0; ldm = ms_now(); dyn_redraw_part(p); }   /* only the part that changed */
