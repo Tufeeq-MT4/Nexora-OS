@@ -19,7 +19,7 @@ kernel.bin: kernel.elf
 	objcopy -O binary kernel.elf kernel.bin
 
 boot.bin: boot.S kernel.bin
-	SZ=$$(stat -c%s kernel.bin); KS=$$(( (SZ + 511) / 512 )); \
+	@SZ=$$(stat -c%s kernel.bin); KS=$$(( (SZ + 511) / 512 )); \
 	echo "kernel bytes: $$SZ  sectors: $$KS"; \
 	as --32 --defsym KSECTORS=$$KS --defsym KBYTES=$$SZ boot.S -o boot.o && \
 	ld -m elf_i386 -Ttext 0x7C00 -e _start -o boot.elf boot.o && \
@@ -44,9 +44,17 @@ os.img: boot.bin kernel.bin walls.bin
 	@if [ -s .settings.sec ]; then dd if=.settings.sec of=os.img bs=512 seek=2800 conv=notrunc status=none; echo "OK: your saved settings were kept"; fi
 	@echo "OK: os.img ready"
 
-run: os.img
+# the data disk = your files (Explorer / Notepad). It is created once, formatted by Nexora on first start,
+# and "make clean" never deletes it.  Delete it yourself with:  make reset-data
+data.img:
+	@truncate -s 64M data.img
+	@echo "OK: data.img created (64 MB, empty - Nexora formats it on first start)"
+
+run: os.img data.img
 	# accel=kvm:tcg = use the CPU hardware (fast, smooth) when /dev/kvm exists, otherwise fall back to slow software mode
-	qemu-system-i386 -machine pc,accel=kvm:tcg -m 128 -drive file=os.img,format=raw -vga std -rtc base=localtime -display gtk,zoom-to-fit=on
+	qemu-system-i386 -machine pc,accel=kvm:tcg -m 128 \
+	  -drive file=os.img,format=raw,if=ide,index=0 -drive file=data.img,format=raw,if=ide,index=1 \
+	  -vga std -rtc base=localtime -display gtk,zoom-to-fit=on
 
 clean:
 	@if [ -f os.img ]; then dd if=os.img of=.settings.sec bs=512 skip=2800 count=1 status=none 2>/dev/null || true; fi
@@ -57,4 +65,9 @@ reset-settings:
 	rm -f .settings.sec os.img
 	@echo "Settings erased. Run: make run"
 
-.PHONY: all run clean reset-settings
+# erase ALL your files (the data disk)
+reset-data:
+	rm -f data.img
+	@echo "Data disk erased. It is created fresh the next time you run: make run"
+
+.PHONY: all run clean reset-settings reset-data

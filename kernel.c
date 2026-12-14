@@ -27,7 +27,7 @@ static u32 *BACK, *WALL, *SCR, *WALL_D, *WALL_N;   /* WALL = wallpaper in use, _
 static u32 gl_fill = 118, gl_edge = 54;            /* glass transparency (lower = more transparent) */
 static int wp_choice;                              /* 0 night, 1 desert, 2.. photo wallpapers */
 static int nwp;                                    /* photo wallpapers found on the disk (walls.bin) */
-static u32 *WALL_P, *THUMBS;                       /* WALL_P = photo wallpaper, THUMBS = settings previews */
+static u32 *WALL_P, *THUMBS, *AN;                       /* WALL_P = photo wallpaper, THUMBS = settings previews */
 static int pf_ok, pf_vis;                          /* hardware page flip (QEMU std VGA) */
 static u32 *TMP;                                   /* off-screen buffer for smooth transitions */
 static int glass_lvl = 2, show_w = 1, clock24;      /* taskbar controls */
@@ -82,6 +82,7 @@ static u8  mpk[3];
       WALL_N = (u32 *)__builtin_malloc((unsigned)W * H * 4);
       SCR  = (u32 *)__builtin_malloc((unsigned)W * H * 4);
       TMP = (u32 *)__builtin_malloc((unsigned)W * H * 4);
+      AN = (u32 *)__builtin_malloc(2100000u * 4);
       WALL_P = (u32 *)__builtin_malloc((unsigned)W * H * 4);
       THUMBS = (u32 *)__builtin_malloc(9 * 128 * 72 * 4);
       WALL = WALL_D; mx = W / 2; my = H / 2;
@@ -102,6 +103,12 @@ static u8  mpk[3];
   extern int host_ata_write(unsigned lba, const unsigned char *src);
   static int  ata_write(u32 lba, const u8 *src) { return host_ata_write(lba, src); }
   static u32  ata_identify_mb(void)   { return 128; }
+  extern unsigned host_fs_sectors(void);
+  extern int host_fs_rd(unsigned lba, unsigned n, void *dst);
+  extern int host_fs_wr(unsigned lba, unsigned n, const void *src);
+  static u32 fs_hw_sectors(void) { return host_fs_sectors(); }
+  static int fs_hw_rd(u32 lba, u32 n, void *dst) { return host_fs_rd(lba, n, dst); }
+  static int fs_hw_wr(u32 lba, u32 n, const void *src) { return host_fs_wr(lba, n, src); }
   static void plat_blit_page(const u32 *s, int p) { (void)s; (void)p; }
   static void plat_flip(int p)        { (void)p; }
   static u32 *plat_page(int p)        { (void)p; return 0; }
@@ -236,6 +243,14 @@ static u8  mpk[3];
   static u32 *plat_page(int page) { return (fb_bpp == 32 && !fb_swap) ? (u32 *)(fb_base + (u32)page * (u32)H * fb_pitch) : 0; }
 
   /* ---- ATA PIO (primary master) : used to read the wallpaper pack from the disk image ---- */
+  /* writes only ever happen inside a virtual machine (on a real PC the legacy IDE port can be the computer's own disk) */
+  static int in_vm(void) {
+      u32 a, b, c, d;
+      __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+      if (c & 0x80000000u) return 1;                                           /* "running under a hypervisor" bit */
+      __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x40000000u), "c"(0));
+      return b == 0x54474354u /* TCGT (QEMU software mode) */ || b == 0x4B4D564Bu /* KVMK (QEMU + KVM) */;
+  }
   static int ata_read(u32 lba, u32 n, u8 *dst) {
       while (n) {
           u32 c = n > 128 ? 128 : n, k; int g;
@@ -260,6 +275,7 @@ static u8  mpk[3];
 
   static int ata_write(u32 lba, const u8 *src) {      /* one sector, used to save the settings */
       u32 words = 256; int g;
+      if (!in_vm()) return -1;                        /* SAFETY: see in_vm() */
       g = 1000000; while ((inb(0x1F7) & 0x80) && --g) { }
       if (!g || inb(0x1F7) == 0xFF) return -1;
       outb(0x1F6, (u8)(0xE0 | ((lba >> 24) & 0x0F)));
@@ -287,6 +303,63 @@ static u8  mpk[3];
       return (((u32)id[61] << 16) | id[60]) / 2048u;
   }
 
+  /* ---- data disk = ATA primary SLAVE.  Only inside a virtual machine (on a real PC it could be somebody's own disk). ---- */
+  static void ata_dly(void) { inb(0x3F6); inb(0x3F6); inb(0x3F6); inb(0x3F6); }
+  static int ata_busy_wait(void) { int g = 1000000; while ((inb(0x1F7) & 0x80) && --g) { } return g != 0; }
+  static u32 fs_hw_sectors(void) {
+      u16 id[256]; u16 *p = id; u32 words = 256, n; u8 st;
+      if (!in_vm()) return 0;
+      outb(0x1F6, 0xB0); ata_dly();                      /* select the slave */
+      st = inb(0x1F7); if (st == 0 || st == 0xFF || st == 0x7F) return 0;
+      if (!ata_busy_wait()) return 0;
+      outb(0x1F2, 0); outb(0x1F3, 0); outb(0x1F4, 0); outb(0x1F5, 0); outb(0x1F7, 0xEC); ata_dly();
+      st = inb(0x1F7); if (st == 0 || st == 0xFF) return 0;
+      if (!ata_busy_wait()) return 0;
+      if (inb(0x1F4) || inb(0x1F5)) return 0;            /* ATAPI / SATA signature: not a plain disk */
+      if (!(inb(0x1F7) & 0x08) || (inb(0x1F7) & 0x01)) return 0;
+      __asm__ volatile("rep insw" : "+D"(p), "+c"(words) : "d"((u16)0x1F0) : "memory");
+      n = ((u32)id[61] << 16) | id[60];
+      return n > 0x0FFFFFFFu ? 0x0FFFFFFFu : n;
+  }
+  static int fs_hw_rd(u32 lba, u32 n, void *dstv) {
+      u8 *dst = (u8 *)dstv;
+      if (!in_vm()) return -1;
+      while (n) {
+          u32 c = n > 64 ? 64 : n, k;
+          if (!ata_busy_wait()) return -1;
+          outb(0x1F6, (u8)(0xF0 | ((lba >> 24) & 0x0F))); ata_dly();
+          outb(0x1F2, (u8)c); outb(0x1F3, (u8)lba); outb(0x1F4, (u8)(lba >> 8)); outb(0x1F5, (u8)(lba >> 16));
+          outb(0x1F7, 0x20);
+          for (k = 0; k < c; k++) {
+              u32 words = 256;
+              ata_dly(); if (!ata_busy_wait()) return -1;
+              if (inb(0x1F7) & 0x21) return -1;
+              if (!(inb(0x1F7) & 0x08)) return -1;
+              __asm__ volatile("rep insw" : "+D"(dst), "+c"(words) : "d"((u16)0x1F0) : "memory");
+          }
+          n -= c; lba += c;
+      }
+      return 0;
+  }
+  static int fs_hw_wr(u32 lba, u32 n, const void *srcv) {
+      const u8 *src = (const u8 *)srcv;
+      if (!in_vm()) return -1;
+      while (n) {
+          u32 words = 256;
+          if (!ata_busy_wait()) return -1;
+          outb(0x1F6, (u8)(0xF0 | ((lba >> 24) & 0x0F))); ata_dly();
+          outb(0x1F2, 1); outb(0x1F3, (u8)lba); outb(0x1F4, (u8)(lba >> 8)); outb(0x1F5, (u8)(lba >> 16));
+          outb(0x1F7, 0x30); ata_dly();
+          if (!ata_busy_wait() || !(inb(0x1F7) & 0x08)) return -1;
+          __asm__ volatile("rep outsw" : "+S"(src), "+c"(words) : "d"((u16)0x1F0) : "memory");
+          if (!ata_busy_wait()) return -1;
+          if (inb(0x1F7) & 0x21) return -1;
+          n--; lba++;
+      }
+      outb(0x1F7, 0xE7); ata_busy_wait();                /* flush the cache */
+      return 0;
+  }
+
   static void plat_init(void) {
       struct bootinfo *b = (struct bootinfo *)0x5800;
       W = (int)b->width; H = (int)b->height;
@@ -294,7 +367,7 @@ static u8  mpk[3];
       if (fb_bpp != 24) fb_bpp = 32;
       if (fb_pitch < (u32)W * (fb_bpp >> 3)) fb_pitch = (u32)W * (fb_bpp >> 3);
       fb_swap = (b->redpos == 0);
-      BACK = (u32 *)0x00400000; WALL_D = (u32 *)0x01000000; SCR = (u32 *)0x02000000; WALL_N = (u32 *)0x03000000; TMP = (u32 *)0x04000000; WALL_P = (u32 *)0x05000000; THUMBS = (u32 *)0x06000000; WALL = WALL_D;
+      BACK = (u32 *)0x00400000; WALL_D = (u32 *)0x01000000; SCR = (u32 *)0x02000000; WALL_N = (u32 *)0x03000000; TMP = (u32 *)0x04000000; AN = (u32 *)0x07800000; WALL_P = (u32 *)0x05000000; THUMBS = (u32 *)0x06000000; WALL = WALL_D;
       time_init();
       mouse_init();
       pf_init();
@@ -1026,7 +1099,7 @@ static void corner_brand(int x, int y) {
 
 /* ---- keyboard ---- */
 static const char SC_NORM[] = "\0\033" "1234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
-static int  kb_shift, kb_ext;
+static int  kb_shift, kb_ext, kb_ctrl;
 static int shift_sym(int c) {
     switch (c) {
     case '1': return '!'; case '2': return '@'; case '3': return '#'; case '4': return '$'; case '5': return '%';
@@ -1043,11 +1116,20 @@ static int key_char(void) {
     if (sc == 0xE0) { kb_ext = 1; return 0; }
     if (sc == 0x2A || sc == 0x36) { kb_shift = 1; return 0; }
     if (sc == 0xAA || sc == 0xB6) { kb_shift = 0; return 0; }
+    if (sc == 0x1D) { kb_ctrl = 1; kb_ext = 0; return 0; }
+    if (sc == 0x9D) { kb_ctrl = 0; kb_ext = 0; return 0; }
     if (sc & 0x80) { kb_ext = 0; return 0; }
     {
         int ext = kb_ext; kb_ext = 0;
+        if (ext) {
+            switch (sc) {
+                case 0x48: return 0x110; case 0x50: return 0x111; case 0x49: return 0x112; case 0x51: return 0x113; case 0x53: return 0x114;
+            }
+            return 0;
+        }
         if (!ext) {
             switch (sc) {
+                case 0x3C: return 0x115;               /* F2 = rename */
                 case 0x47: return '7'; case 0x48: return '8'; case 0x49: return '9';
                 case 0x4B: return '4'; case 0x4C: return '5'; case 0x4D: return '6';
                 case 0x4F: return '1'; case 0x50: return '2'; case 0x51: return '3';
@@ -1057,6 +1139,7 @@ static int key_char(void) {
         }
         if (sc < (int)sizeof(SC_NORM) - 1) {
             int c = SC_NORM[sc];
+            if (kb_ctrl && c >= 'a' && c <= 'z') return 0x200 + (c - 'a');
             if (kb_shift && c >= 'a' && c <= 'z') c -= 32; else if (kb_shift) c = shift_sym(c);
             return c;
         }
@@ -1122,10 +1205,13 @@ static void settings_load(void) {
 }
 
 /* ---- start-up work, done in small slices while the logo / loading bar is on screen ---- */
+static int fs_tried;
+static void fs_init(void);
 static int boot_work(u32 budget_ms) {                /* returns 1 when everything is ready */
     u32 t0 = ms_now();
     do {
         if (bw_disk == 0)      { wp_init(); bw_disk = 1; }
+        else if (bw_disk == 2 && !fs_tried) { fs_tried = 1; fs_init(); }
         else if (bw_disk == 1) { settings_load(); bw_disk = 2; }                 /* also decides which wallpaper is needed now */
         else if (bw_need == 0 && bw_night < H) night_step(8);
         else if (bw_need == 1 && bw_dune < H)  dune_step(8);
@@ -1234,6 +1320,300 @@ static void diamond(int cx, int cy, int r, u32 col, u32 a) {            /* passw
 }
 static int text_r(const u8 *f, int rx, int yb, const char *s, u32 col, u32 a) { return draw_text(f, rx - text_w(f, s), yb, s, col, a); }
 static int lc(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+
+/* ---- NXFS memory + clock (the file system lives on the data disk) ---- */
+#ifdef HOST
+static u8 fs_ram_h[0x70000];
+#define FS_PTR(o) (fs_ram_h + (o))
+#else
+#define FS_PTR(o) ((u8 *)(0x07000000u + (o)))
+#endif
+static u32 fs_time(void);
+static void fs_mem(void);
+/* ======================================================================
+ *  NXFS  -  the Nexora file system
+ *  Lives on a second (data) disk, so rebuilding the OS never touches your files.
+ *  4 KB blocks.  Block 0 = super block, then the bitmap, then 2048 inodes (64 bytes each), then data.
+ *  A file = 12 direct blocks + 1 indirect block (up to 4.2 MB).  A folder = a file that holds 32 byte entries.
+ *  Needs from the platform:  fs_hw_sectors()  fs_hw_rd()  fs_hw_wr()  fs_time()  and the buffers set up in fs_mem().
+ * ====================================================================== */
+#define FS_BS      4096u
+#define FS_SPB     8u
+#define FS_NINO    2048u
+#define FS_MAXBLK  65536u                  /* manages at most 256 MB */
+#define FS_ROOT    1u
+#define FS_NAMEMAX 27
+#define FS_FILE    1
+#define FS_DIR     2
+#define FS_OK       0
+#define FS_EIO     -1
+#define FS_EEXIST  -2
+#define FS_ENOSPC  -3
+#define FS_ENAME   -4
+#define FS_ENOENT  -5
+#define FS_ENOINO  -6
+struct fs_ino_  { u16 type, links; u32 size, mtime, d[12], ind; };          /* 64 bytes */
+struct fs_dent_ { u32 ino; char name[28]; };                                /* 32 bytes */
+struct fs_ent_  { u32 ino, size, mtime; u16 type; char name[28]; };
+struct fs_sb_   { u32 magic, version, nblk, bm_blk, bm_n, ino_blk, ino_n, data_blk, free_blk; };
+static struct fs_sb_ fs_sb;
+static int fs_state;                       /* 0 = no data disk, 1 = ready, -1 = a disk that is not ours (left alone) */
+static u8 *fs_bm, *fs_b1, *fs_b2, *fs_b3, *fs_bi, *fs_z;                   /* bitmap + scratch blocks */
+static struct fs_ino_ *fs_in;                                                /* whole inode table lives in RAM */
+static u32 fs_hint, fs_ihint, fs_bi_blk;
+static int fs_dbm[2], fs_dsb;
+
+static int fs_rdb(u32 b, void *p)       { return fs_hw_rd(b * FS_SPB, FS_SPB, p); }
+static int fs_wrb(u32 b, const void *p) { return fs_hw_wr(b * FS_SPB, FS_SPB, p); }
+static void fs_put_ino(u32 ino) { fs_wrb(fs_sb.ino_blk + ino / 64u, (u8 *)fs_in + (ino / 64u) * FS_BS); }
+static void fs_commit(void) {              /* write what changed: bitmap blocks and the super block */
+    int i;
+    for (i = 0; i < 2; i++) if (fs_dbm[i]) { fs_wrb(fs_sb.bm_blk + (u32)i, fs_bm + (u32)i * FS_BS); fs_dbm[i] = 0; }
+    if (fs_dsb) { memset(fs_b3, 0, FS_BS); memcpy(fs_b3, &fs_sb, sizeof fs_sb); fs_wrb(0, fs_b3); fs_dsb = 0; }
+}
+static u32 fs_alloc(void) {
+    u32 i, n = fs_sb.nblk, b;
+    for (i = 0; i < n; i++) {
+        b = fs_hint + i; if (b >= n) b -= n;
+        if (b >= fs_sb.data_blk && !(fs_bm[b >> 3] & (1u << (b & 7)))) {
+            fs_bm[b >> 3] |= (u8)(1u << (b & 7)); fs_dbm[b >> 15] = 1; fs_sb.free_blk--; fs_dsb = 1; fs_hint = b + 1; return b;
+        }
+    }
+    return 0;
+}
+static void fs_free(u32 b) {
+    if (b < fs_sb.data_blk || b >= fs_sb.nblk) return;
+    if (fs_bm[b >> 3] & (1u << (b & 7))) { fs_bm[b >> 3] &= (u8)~(1u << (b & 7)); fs_dbm[b >> 15] = 1; fs_sb.free_blk++; fs_dsb = 1; }
+}
+/* block number of block k of a file; alloc = 1 creates it. 0 = none / disk full */
+static u32 fs_bmap(struct fs_ino_ *ip, u32 k, int alloc) {
+    u32 b;
+    if (k < 12) { b = ip->d[k]; if (!b && alloc) { b = fs_alloc(); ip->d[k] = b; } return b; }
+    k -= 12; if (k >= 1024) return 0;
+    if (!ip->ind) {
+        if (!alloc) return 0;
+        b = fs_alloc(); if (!b) return 0;
+        fs_wrb(b, fs_z); ip->ind = b; fs_bi_blk = 0;
+    }
+    if (fs_bi_blk != ip->ind) { fs_rdb(ip->ind, fs_bi); fs_bi_blk = ip->ind; }
+    b = ((u32 *)fs_bi)[k];
+    if (!b && alloc) { b = fs_alloc(); if (!b) return 0; ((u32 *)fs_bi)[k] = b; fs_wrb(ip->ind, fs_bi); }
+    return b;
+}
+static u32 fs_nblocks(struct fs_ino_ *ip) {
+    u32 i, n = 0;
+    for (i = 0; i < 12; i++) if (ip->d[i]) n++;
+    if (ip->ind) { n++; fs_rdb(ip->ind, fs_bi); fs_bi_blk = ip->ind; for (i = 0; i < 1024; i++) if (((u32 *)fs_bi)[i]) n++; }
+    return n;
+}
+static void fs_trunc(struct fs_ino_ *ip) {
+    u32 i;
+    for (i = 0; i < 12; i++) { if (ip->d[i]) fs_free(ip->d[i]); ip->d[i] = 0; }
+    if (ip->ind) {
+        fs_rdb(ip->ind, fs_bi);
+        for (i = 0; i < 1024; i++) if (((u32 *)fs_bi)[i]) fs_free(((u32 *)fs_bi)[i]);
+        fs_free(ip->ind); ip->ind = 0;
+    }
+    fs_bi_blk = 0; ip->size = 0;
+}
+static int fs_streq_ci(const char *a, const char *b) { while (*a && lc(*a) == lc(*b)) { a++; b++; } return lc(*a) == lc(*b); }
+static int fs_name_ok(const char *n) {
+    int i = 0;
+    if (!n[0]) return 0;
+    for (; n[i]; i++) { if (i >= FS_NAMEMAX) return 0; if ((unsigned char)n[i] < 32 || n[i] == '/' || n[i] == '\\' || n[i] == ':' || n[i] == '*' || n[i] == '?' || n[i] == '"' || n[i] == '<' || n[i] == '>' || n[i] == '|' || (unsigned char)n[i] > 126) return 0; }
+    if (n[0] == ' ' || n[i - 1] == ' ') return 0;
+    if (n[0] == '.' && (!n[1] || (n[1] == '.' && !n[2]))) return 0;
+    return 1;
+}
+
+/* ---- folders ---- */
+static u32 fs_lookup(u32 dir, const char *name, u32 *oblk, u32 *oidx) {
+    struct fs_ino_ *ip; u32 nb, k, i, b; struct fs_dent_ *de;
+    if (dir == 0 || dir >= FS_NINO) return 0;
+    ip = &fs_in[dir]; if (ip->type != FS_DIR) return 0;
+    nb = ip->size / FS_BS;
+    for (k = 0; k < nb; k++) {
+        b = fs_bmap(ip, k, 0); if (!b) continue;
+        fs_rdb(b, fs_b1); de = (struct fs_dent_ *)fs_b1;
+        for (i = 0; i < 128; i++) if (de[i].ino && fs_streq_ci(de[i].name, name)) { if (oblk) *oblk = b; if (oidx) *oidx = i; return de[i].ino; }
+    }
+    return 0;
+}
+static int fs_dir_add(u32 dir, const char *name, u32 ino) {
+    struct fs_ino_ *ip = &fs_in[dir]; u32 nb = ip->size / FS_BS, k, i, b; struct fs_dent_ *de; int n;
+    for (k = 0; k < nb; k++) {
+        b = fs_bmap(ip, k, 0); if (!b) continue;
+        fs_rdb(b, fs_b1); de = (struct fs_dent_ *)fs_b1;
+        for (i = 0; i < 128; i++) if (!de[i].ino) {
+            de[i].ino = ino; memset(de[i].name, 0, 28); for (n = 0; name[n] && n < 27; n++) de[i].name[n] = name[n];
+            fs_wrb(b, fs_b1); return FS_OK;
+        }
+    }
+    if (nb >= 12u + 1024u) return FS_ENOSPC;
+    b = fs_bmap(ip, nb, 1); if (!b) return FS_ENOSPC;
+    memset(fs_b1, 0, FS_BS); de = (struct fs_dent_ *)fs_b1;
+    de[0].ino = ino; for (n = 0; name[n] && n < 27; n++) de[0].name[n] = name[n];
+    fs_wrb(b, fs_b1); ip->size += FS_BS; fs_put_ino(dir);
+    return FS_OK;
+}
+static void fs_dir_clear(u32 blk, u32 idx) { fs_rdb(blk, fs_b1); ((struct fs_dent_ *)fs_b1)[idx].ino = 0; fs_wrb(blk, fs_b1); }
+static u32 fs_first_child(u32 dir, u32 *oblk, u32 *oidx) {
+    struct fs_ino_ *ip = &fs_in[dir]; u32 nb = ip->size / FS_BS, k, i, b; struct fs_dent_ *de;
+    for (k = 0; k < nb; k++) {
+        b = fs_bmap(ip, k, 0); if (!b) continue;
+        fs_rdb(b, fs_b1); de = (struct fs_dent_ *)fs_b1;
+        for (i = 0; i < 128; i++) if (de[i].ino) { *oblk = b; *oidx = i; return de[i].ino; }
+    }
+    return 0;
+}
+/* create a file or folder inside `dir`. returns its inode number, or a negative error */
+static int fs_create(u32 dir, const char *name, int type) {
+    u32 i, ino = 0; int r;
+    if (!fs_name_ok(name)) return FS_ENAME;
+    if (fs_lookup(dir, name, 0, 0)) return FS_EEXIST;
+    for (i = 0; i < FS_NINO; i++) { u32 c = 1 + (fs_ihint + i) % (FS_NINO - 1); if (fs_in[c].type == 0) { ino = c; break; } }
+    if (!ino) return FS_ENOINO;
+    if (fs_sb.free_blk < 3) return FS_ENOSPC;
+    memset(&fs_in[ino], 0, sizeof fs_in[ino]);
+    fs_in[ino].type = (u16)type; fs_in[ino].links = 1; fs_in[ino].mtime = fs_time();
+    r = fs_dir_add(dir, name, ino);
+    if (r < 0) { fs_in[ino].type = 0; return r; }
+    fs_ihint = ino; fs_put_ino(ino); fs_commit();
+    return (int)ino;
+}
+static void fs_rm_tree(u32 ino, int depth) {
+    struct fs_ino_ *ip = &fs_in[ino];
+    if (ip->type == FS_DIR && depth < 40) { u32 c, bl, ix; while ((c = fs_first_child(ino, &bl, &ix)) != 0) { fs_rm_tree(c, depth + 1); fs_dir_clear(bl, ix); } }
+    fs_trunc(ip); ip->type = 0; ip->links = 0; fs_put_ino(ino);
+}
+static int fs_remove(u32 dir, const char *name) {          /* file, or folder with everything inside */
+    u32 bl, ix, ino = fs_lookup(dir, name, &bl, &ix);
+    if (!ino) return FS_ENOENT;
+    if (ino == FS_ROOT) return FS_EIO;
+    fs_rm_tree(ino, 0); fs_dir_clear(bl, ix); fs_commit();
+    return FS_OK;
+}
+static int fs_rename(u32 dir, const char *from, const char *to) {
+    u32 bl, ix, ino; int n;
+    if (!fs_name_ok(to)) return FS_ENAME;
+    ino = fs_lookup(dir, from, &bl, &ix); if (!ino) return FS_ENOENT;
+    if (!fs_streq_ci(from, to) && fs_lookup(dir, to, 0, 0)) return FS_EEXIST;
+    ino = fs_lookup(dir, from, &bl, &ix);
+    fs_rdb(bl, fs_b1);
+    memset(((struct fs_dent_ *)fs_b1)[ix].name, 0, 28); for (n = 0; to[n]; n++) ((struct fs_dent_ *)fs_b1)[ix].name[n] = to[n];
+    fs_wrb(bl, fs_b1);
+    return FS_OK;
+}
+static int fs_ent_less(const struct fs_ent_ *a, const struct fs_ent_ *b) {      /* folders first, then by name */
+    int i;
+    if (a->type != b->type) return a->type == FS_DIR;
+    for (i = 0; i < 28; i++) { int x = lc((unsigned char)a->name[i]), y = lc((unsigned char)b->name[i]); if (x != y) return x < y; if (!x) break; }
+    return 0;
+}
+static int fs_list(u32 dir, struct fs_ent_ *out, int max) {
+    struct fs_ino_ *ip; u32 nb, k, i, b; struct fs_dent_ *de; int n = 0, a, c;
+    if (dir == 0 || dir >= FS_NINO) return 0;
+    ip = &fs_in[dir]; nb = ip->size / FS_BS;
+    for (k = 0; k < nb && n < max; k++) {
+        b = fs_bmap(ip, k, 0); if (!b) continue;
+        fs_rdb(b, fs_b1); de = (struct fs_dent_ *)fs_b1;
+        for (i = 0; i < 128 && n < max; i++) if (de[i].ino && de[i].ino < FS_NINO && fs_in[de[i].ino].type) {
+            struct fs_ino_ *cp = &fs_in[de[i].ino];
+            out[n].ino = de[i].ino; out[n].size = cp->size; out[n].mtime = cp->mtime; out[n].type = cp->type;
+            memcpy(out[n].name, de[i].name, 28); out[n].name[27] = 0; n++;
+        }
+    }
+    for (a = 1; a < n; a++) { struct fs_ent_ t = out[a]; c = a - 1; while (c >= 0 && fs_ent_less(&t, &out[c])) { out[c + 1] = out[c]; c--; } out[c + 1] = t; }
+    return n;
+}
+/* ---- file contents ---- */
+static int fs_read(u32 ino, void *dst, u32 max) {            /* whole file (up to max bytes); returns the length */
+    struct fs_ino_ *ip; u32 len, done = 0, k = 0, b, n;
+    if (ino == 0 || ino >= FS_NINO) return FS_EIO;
+    ip = &fs_in[ino]; len = ip->size; if (len > max) len = max;
+    while (done < len) {
+        n = len - done; if (n > FS_BS) n = FS_BS;
+        b = fs_bmap(ip, k++, 0);
+        if (!b) memset((u8 *)dst + done, 0, n); else { fs_rdb(b, fs_b1); memcpy((u8 *)dst + done, fs_b1, n); }
+        done += n;
+    }
+    return (int)len;
+}
+static int fs_write_file(u32 ino, const void *src, u32 len) {   /* replaces the whole content */
+    struct fs_ino_ *ip; u32 need, extra, k, n, b, done = 0;
+    if (ino == 0 || ino >= FS_NINO) return FS_EIO;
+    ip = &fs_in[ino];
+    need = (len + FS_BS - 1) / FS_BS; if (need > 12u + 1024u) return FS_ENOSPC;
+    extra = need > 12 ? 1 : 0;
+    if (fs_sb.free_blk + fs_nblocks(ip) < need + extra) return FS_ENOSPC;      /* check first, so a full disk never loses the old file */
+    fs_trunc(ip);
+    for (k = 0; k < need; k++) {
+        b = fs_bmap(ip, k, 1); if (!b) { fs_trunc(ip); fs_put_ino(ino); fs_commit(); return FS_ENOSPC; }
+        n = len - done; if (n > FS_BS) n = FS_BS;
+        memset(fs_b2, 0, FS_BS); memcpy(fs_b2, (const u8 *)src + done, n);
+        fs_wrb(b, fs_b2); done += n;
+    }
+    ip->size = len; ip->mtime = fs_time(); fs_put_ino(ino); fs_commit();
+    return FS_OK;
+}
+static u32 fs_free_bytes(void)  { return fs_sb.free_blk * FS_BS; }
+static u32 fs_total_bytes(void) { return (fs_sb.nblk - fs_sb.data_blk) * FS_BS; }
+
+/* ---- format / mount ---- */
+static int fs_format(u32 sectors) {
+    u32 nblk = sectors / FS_SPB, i;
+    if (nblk > FS_MAXBLK) nblk = FS_MAXBLK;
+    memset(&fs_sb, 0, sizeof fs_sb);
+    fs_sb.magic = 0x5346584Eu; fs_sb.version = 1; fs_sb.nblk = nblk;
+    fs_sb.bm_blk = 1; fs_sb.bm_n = (nblk + 32767u) / 32768u;
+    fs_sb.ino_blk = 1 + fs_sb.bm_n; fs_sb.ino_n = FS_NINO * 64u / FS_BS; fs_sb.data_blk = fs_sb.ino_blk + fs_sb.ino_n;
+    if (fs_sb.data_blk + 32 > nblk) return FS_ENOSPC;
+    memset(fs_bm, 0, 2 * FS_BS); memset(fs_in, 0, FS_NINO * 64u);
+    for (i = 0; i < fs_sb.data_blk; i++) fs_bm[i >> 3] |= (u8)(1u << (i & 7));
+    for (i = nblk; i < fs_sb.bm_n * 32768u; i++) fs_bm[i >> 3] |= (u8)(1u << (i & 7));       /* bits past the end are never free */
+    fs_sb.free_blk = nblk - fs_sb.data_blk;
+    fs_in[FS_ROOT].type = FS_DIR; fs_in[FS_ROOT].links = 1; fs_in[FS_ROOT].mtime = fs_time();
+    for (i = 0; i < fs_sb.ino_n; i++) fs_wrb(fs_sb.ino_blk + i, (u8 *)fs_in + i * FS_BS);
+    fs_dbm[0] = fs_dbm[1] = 1; fs_dsb = 1; fs_hint = fs_sb.data_blk; fs_ihint = 1; fs_bi_blk = 0;
+    fs_commit();
+    return FS_OK;
+}
+static void fs_mount_default(void) {                        /* the folders everybody expects */
+    static const char *const D[6] = { "Documents", "Downloads", "Pictures", "Music", "Videos", "Desktop" };
+    static const char W[] = "Welcome to Nexora OS!\n\nThis file lives on your data disk.\nYou can edit it in Notepad and save it with Ctrl+S.\n";
+    int i, f; u32 doc;
+    for (i = 0; i < 6; i++) fs_create(FS_ROOT, D[i], FS_DIR);
+    doc = fs_lookup(FS_ROOT, "Documents", 0, 0);
+    if (doc) { f = fs_create(doc, "Welcome.txt", FS_FILE); if (f > 0) fs_write_file((u32)f, W, sizeof W - 1); }
+}
+static void fs_init(void) {
+    u32 sec, i, any = 0;
+    fs_state = 0;
+    sec = fs_hw_sectors();
+    if (sec < 2048) return;                                  /* no data disk (or too small) */
+    fs_mem();
+    if (fs_rdb(0, fs_b3) < 0) return;
+    memcpy(&fs_sb, fs_b3, sizeof fs_sb);
+    if (fs_sb.magic == 0x5346584Eu && fs_sb.version == 1 && fs_sb.nblk <= FS_MAXBLK && fs_sb.nblk * FS_SPB <= sec && fs_sb.bm_blk == 1
+        && fs_sb.ino_blk == 1 + fs_sb.bm_n && fs_sb.ino_n == FS_NINO * 64u / FS_BS && fs_sb.data_blk == fs_sb.ino_blk + fs_sb.ino_n && fs_sb.data_blk < fs_sb.nblk) {
+        memset(fs_bm, 0, 2 * FS_BS);
+        for (i = 0; i < fs_sb.bm_n; i++) fs_rdb(fs_sb.bm_blk + i, fs_bm + i * FS_BS);
+        for (i = 0; i < fs_sb.ino_n; i++) fs_rdb(fs_sb.ino_blk + i, (u8 *)fs_in + i * FS_BS);
+        fs_hint = fs_sb.data_blk; fs_ihint = 1; fs_bi_blk = 0; fs_dbm[0] = fs_dbm[1] = fs_dsb = 0;
+        fs_state = fs_in[FS_ROOT].type == FS_DIR ? 1 : -1;
+        return;
+    }
+    for (i = 0; i < FS_BS; i++) if (fs_b3[i]) { any = 1; break; }
+    if (any) { fs_state = -1; return; }                      /* somebody else's disk: never touch it */
+    if (fs_format(sec) == FS_OK) { fs_state = 1; fs_mount_default(); }
+}
+
+static void fs_mem(void) {
+    u8 *m = FS_PTR(0);
+    fs_bm = m; fs_in = (struct fs_ino_ *)(m + 8192); fs_b1 = m + 8192 + 131072; fs_b2 = fs_b1 + 4096; fs_b3 = fs_b2 + 4096; fs_bi = fs_b3 + 4096; fs_z = fs_bi + 4096;
+    memset(fs_z, 0, 4096);
+}
+static u32 fs_time(void) { struct tm_ t; rtc_time(&t); return ((u32)(t.year - 2000) << 25) | ((u32)t.mon << 21) | ((u32)t.day << 16) | ((u32)t.h << 11) | ((u32)t.m << 5); }
 static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
 static int starts(const char *s, const char *p) { while (*p) { if (*s++ != *p++) return 0; } return 1; }
 static void itoa_s(char *o, int v) { if (v < 0) { *o++ = '-'; v = -v; } u2s(o, (u32)v, 1); }
@@ -1470,7 +1850,6 @@ static int sfocus, want_lock;
 static char sbuf[24]; static int sn;
 static int dr_x, dr_y, dr_w, dr_h;                       /* last drawn app window (for erasing) */
 /* notepad */
-static char npbuf[2048]; static int nplen;
 /* terminal */
 #define TL_N 13
 static char tl[TL_N][96]; static int tln; static char tin[72]; static int tinn;
@@ -1728,34 +2107,408 @@ static const char CB[4][4] = { { '7', '8', '9', '/' }, { '4', '5', '6', '*' }, {
 #define CBH 62
 #define CBG 12
 
+/* ======================================================================
+ *  Explorer + Notepad : real files on the data disk (NXFS)
+ * ====================================================================== */
+#define CTRL(ch) (0x200 + ((ch) - 'a'))
+#define NP_MAX   24000
+#define npbuf    ((char *)FS_PTR(0x50000))      /* the text (24 KB) */
+#define NPLS     ((int *)FS_PTR(0x58000))       /* line starts */
+#define NP_TMP   ((u8 *)FS_PTR(0x60000))        /* scratch for loading a file */
+#define EX_E     ((struct fs_ent_ *)FS_PTR(0x30000))
+#define EX_CLIP  ((u8 *)FS_PTR(0x40000))        /* copy / paste buffer (64 KB) */
+#define EX_MAXE  200
+#define EX_ROWS  10
+#ifdef HOST
+#define EX_DBL 450u
+#else
+#define EX_DBL 500u
+#endif
+#define EX_RY0   166
+#define EX_RH    38
+static void dyn_redraw(void);
+static void fmt_mb(char *o, u32 bytes);
+static void ex_load(void);
+
+static const char *fs_err(int r) {
+    return r == FS_EEXIST ? "That name already exists" : r == FS_ENAME ? "Invalid name" : r == FS_ENOSPC ? "The disk is full"
+         : r == FS_ENOINO ? "Too many files" : r == FS_ENOENT ? "Not found" : "Disk error";
+}
+static void fs_btn(int x, int y, int w, const char *l, int on, u32 col) {
+    rrect(x, y, w, 34, 8, on && col ? col : 0xFFFFFF, on ? (col ? 235 : 30) : 10);
+    text_c(F_UI, x + w / 2, y + 24, l, on ? 0xFFFFFF : 0x6C7A84, on ? 250 : 200);
+}
+static void fmt_size(char *o, u32 b) {
+    char n[12]; o[0] = 0;
+    if (b < 1024) { u2s(n, b, 1); scat(o, n); scat(o, " B"); }
+    else if (b < 1048576u) { u2s(n, (b + 1023) >> 10, 1); scat(o, n); scat(o, " KB"); }
+    else fmt_mb(o, b);
+}
+static void fmt_date(char *o, u32 m) {
+    char n[12]; o[0] = 0;
+    if (!m) { scat(o, "-"); return; }
+    u2s(n, 2000 + (m >> 25), 4); scat(o, n); scat(o, "-"); u2s(n, (m >> 21) & 15, 2); scat(o, n); scat(o, "-"); u2s(n, (m >> 16) & 31, 2); scat(o, n);
+    scat(o, "  "); u2s(n, (m >> 11) & 31, 2); scat(o, n); scat(o, ":"); u2s(n, (m >> 5) & 63, 2); scat(o, n);
+}
+
+/* ---------------------------------------------------------------- Notepad */
+static int nplen, np_dirty, np_mode, np_scroll, np_warn, np_edn, np_fresh;
+static u32 np_ino, np_dir = FS_ROOT;
+static char np_name[28], np_ed[32];
+static const char *np_msg = "";
+static const char *NP_BL[4] = { "New", "Open", "Save", "Save as" };
+static const int   NP_BW[4] = { 70, 80, 80, 110 };
+
+static void np_new(void) {
+    u32 d;
+    nplen = 0; np_ino = 0; np_name[0] = 0; np_dirty = 0; np_scroll = 0; np_warn = 0; np_msg = "";
+    d = fs_state == 1 ? fs_lookup(FS_ROOT, "Documents", 0, 0) : 0;
+    np_dir = d ? d : FS_ROOT;
+}
+static const char *np_load(u32 ino, const char *name, u32 dir) {        /* returns an error text, or 0 when the file is now open */
+    int n, i, o = 0;
+    if (np_dirty) return "Notepad has unsaved changes. Save them first";
+    if (fs_in[ino].size > NP_MAX) return "File is too big for Notepad (max 24 KB)";
+    n = fs_read(ino, NP_TMP, NP_MAX);
+    if (n < 0) return "Disk error";
+    for (i = 0; i < n; i++) {
+        u8 ch = NP_TMP[i];
+        if (ch == 13) continue;
+        if (ch == 9) ch = ' ';
+        if (ch != 10 && (ch < 32 || ch > 126)) return "Not a text file";
+        npbuf[o++] = (char)ch;
+    }
+    nplen = o; np_ino = ino; np_dir = dir; np_dirty = 0; np_scroll = 0; np_warn = 0; np_msg = "";
+    for (i = 0; i < 27 && name[i]; i++) np_name[i] = name[i];
+    np_name[i] = 0;
+    return 0;
+}
+static void np_commit(void) {                                           /* Save as: the name box was confirmed */
+    int r; u32 ino;
+    np_ed[np_edn] = 0;
+    r = fs_create(np_dir, np_ed, FS_FILE);
+    if (r == FS_EEXIST) {
+        ino = fs_lookup(np_dir, np_ed, 0, 0);
+        if (!ino || fs_in[ino].type != FS_FILE) { np_msg = "A folder already has that name"; return; }
+        r = (int)ino;
+    } else if (r < 0) { np_msg = fs_err(r); return; }
+    ino = (u32)r;
+    r = fs_write_file(ino, npbuf, (u32)nplen);
+    if (r < 0) { np_msg = fs_err(r); return; }
+    np_ino = ino; np_dirty = 0; np_mode = 0; np_warn = 0; np_msg = "Saved";
+    { int i; for (i = 0; i < 27 && np_ed[i]; i++) np_name[i] = np_ed[i]; np_name[i] = 0; }
+    ex_load();
+}
+static void np_save(int as) {
+    if (fs_state != 1) { np_msg = "No data disk"; return; }
+    np_warn = 0;
+    if (!as && np_ino && fs_lookup(np_dir, np_name, 0, 0) == np_ino) {       /* the file is still there: just overwrite it */
+        int r = fs_write_file(np_ino, npbuf, (u32)nplen);
+        if (r < 0) np_msg = fs_err(r); else { np_dirty = 0; np_msg = "Saved"; ex_load(); }
+        return;
+    }
+    np_mode = 1; np_ed[0] = 0; scat(np_ed, np_name[0] ? np_name : "Untitled.txt"); np_edn = slen(np_ed); np_msg = ""; np_fresh = 1;
+}
+static void np_edit_key(int c) {
+    if (c == 27) { np_mode = 0; np_msg = ""; }
+    else if (c == 10) np_commit();
+    else if (c == 8) { np_fresh = 0; if (np_edn) np_ed[--np_edn] = 0; }
+    else if (c >= 32 && c < 127) { if (np_fresh) { np_edn = 0; np_ed[0] = 0; } if (np_edn < 27) { np_ed[np_edn++] = (char)c; np_ed[np_edn] = 0; } np_fresh = 0; }
+}
+static int np_key(int c) {                                              /* 0 nothing, 1 redraw, 2 already redrawn */
+    int vis = 15;
+    if (c == CTRL('s')) { np_save(0); return 1; }
+    if (c == CTRL('n')) { np_warn = 0; np_new(); return 1; }
+    if (c == CTRL('o')) { launch(0); return 2; }
+    if (c == 0x110) { np_scroll++; return 1; }
+    if (c == 0x111) { if (np_scroll) np_scroll--; return 1; }
+    if (c == 0x112) { np_scroll += vis; return 1; }
+    if (c == 0x113) { np_scroll -= vis; if (np_scroll < 0) np_scroll = 0; return 1; }
+    if (c == 8) { if (nplen) { nplen--; np_dirty = 1; np_scroll = 0; np_msg = ""; } return 1; }
+    if (c == 10 || (c >= 32 && c < 127)) {
+        if (nplen >= NP_MAX - 1) { np_msg = "Notepad is full (24 KB)"; return 1; }
+        npbuf[nplen++] = (char)c; np_dirty = 1; np_scroll = 0; np_warn = 0; np_msg = ""; return 1;
+    }
+    return 0;
+}
+static int np_click(int rx, int ry) {
+    int i, bx = 16;
+    if (ry < 52 || ry >= 86) return 1;
+    if (np_mode) {
+        if (inrect(rx, ry, AW - 196, 52, 80, 34)) np_commit();
+        else if (inrect(rx, ry, AW - 108, 52, 90, 34)) { np_mode = 0; np_msg = ""; }
+        return 1;
+    }
+    for (i = 0; i < 4; i++) {
+        if (rx >= bx && rx < bx + NP_BW[i]) {
+            if (i == 0) {
+                if (np_dirty && !np_warn) { np_warn = 1; np_msg = "Unsaved changes. Click New again to discard them"; }
+                else np_new();
+            } else if (i == 1) { launch(0); return 2; }
+            else np_save(i == 3);
+            break;
+        }
+        bx += NP_BW[i] + 8;
+    }
+    return 1;
+}
 static void app_notepad(void) {
-    int x = ax + 16, y = ay + 56, w = AW - 32, h = AH - 72 - 34, i, pad = 16, maxw = w - 2 * pad, lh = 30;
-    int vis = (h - 2 * pad) / lh, nl = 0, lx = 0, k;
-    static int ls[260]; char tmp[200]; char n[12], st[40];
+    int x = ax + 16, y = ay + 94, w = AW - 32, h = AH - 94 - 34, i, pad = 16, maxw = w - 2 * pad - 14, lh = 30;
+    int vis = (h - 2 * pad) / lh, nl = 0, lx = 0, k, bx = x, ms, first, ln;
+    int *ls = NPLS; char tmp[200]; char n[12], st[64];
+    if (np_mode) {
+        rrect(x, ay + 52, w, 34, 8, ui_acc, 40);
+        draw_text(F_UI, x + 14, ay + 76, "Save as:", 0xDDE6EA, 245);
+        rrect(x + 110, ay + 55, w - 110 - 196, 28, 6, 0x04080B, 230);
+        k = draw_text(F_UI, x + 120, ay + 76, np_ed, 0xFFFFFF, 250);
+        fill_rect(k + 1, ay + 59, 2, 20, ui_acc, 256);
+        fs_btn(ax + AW - 196, ay + 52, 80, "Save", 1, 0);
+        fs_btn(ax + AW - 108, ay + 52, 90, "Cancel", 1, 0);
+    } else {
+        for (i = 0; i < 4; i++) { fs_btn(bx, ay + 52, NP_BW[i], NP_BL[i], i != 2 || fs_state == 1, 0); bx += NP_BW[i] + 8; }
+        st[0] = 0; scat(st, np_name[0] ? np_name : "Untitled"); if (np_dirty) scat(st, " *");
+        text_r(F_UI, x + w, ay + 76, st, 0xAFC0C8, 240);
+    }
     rrect(x, y, w, h, 10, 0x04080B, 215);
     if (!nplen) draw_text(F_UI, x + pad, y + pad + 22, "Start typing...", 0x6C7A84, 230);
     ls[0] = 0;
     for (i = 0; i < nplen; i++) {
         char s[2]; int cw_;
-        if (npbuf[i] == '\n') { if (nl < 258) ls[++nl] = i + 1; lx = 0; continue; }
+        if (npbuf[i] == '\n') { if (nl < 1490) ls[++nl] = i + 1; lx = 0; continue; }
         s[0] = npbuf[i]; s[1] = 0; cw_ = text_w(F_UI, s);
-        if (lx + cw_ > maxw) { if (nl < 258) ls[++nl] = i; lx = 0; }
+        if (lx + cw_ > maxw) { if (nl < 1490) ls[++nl] = i; lx = 0; }
         lx += cw_;
     }
     ls[nl + 1] = nplen + 1;
-    {
-        int first = nl + 1 > vis ? nl + 1 - vis : 0, ln;
-        for (ln = first; ln <= nl; ln++) {
-            int a = ls[ln], b = (ln == nl) ? nplen : ls[ln + 1]; int yy = y + pad + 22 + (ln - first) * lh, tx;
-            for (k = 0; a < b && k < 198; a++) if (npbuf[a] != '\n') tmp[k++] = npbuf[a];
-            tmp[k] = 0;
-            tx = draw_text(F_UI, x + pad, yy, tmp, 0xFFFFFF, 250);
-            if (ln == nl) fill_rect(tx + 1, yy - 18, 2, 24, ui_acc, 256);
-        }
+    ms = nl + 1 > vis ? nl + 1 - vis : 0;
+    if (np_scroll > ms) np_scroll = ms;
+    if (np_scroll < 0) np_scroll = 0;
+    first = ms - np_scroll;
+    for (ln = first; ln <= nl && ln < first + vis; ln++) {
+        int a = ls[ln], b = (ln == nl) ? nplen : ls[ln + 1]; int yy = y + pad + 22 + (ln - first) * lh, tx;
+        for (k = 0; a < b && k < 198; a++) if (npbuf[a] != '\n') tmp[k++] = npbuf[a];
+        tmp[k] = 0;
+        tx = draw_text(F_UI, x + pad, yy, tmp, 0xFFFFFF, 250);
+        if (ln == nl && !np_scroll && !np_mode) fill_rect(tx + 1, yy - 18, 2, 24, ui_acc, 256);
     }
-    u2s(n, (u32)nplen, 1); st[0] = 0; scat(st, "Characters: "); scat(st, n);
+    if (ms) {                                        /* scroll bar */
+        int th = h * vis / (nl + 1); if (th < 24) th = 24;
+        rrect(x + w - 10, y + 8 + (h - 16 - th) * first / ms, 5, th, 3, 0xFFFFFF, 60);
+    }
+    u2s(n, (u32)nplen, 1); st[0] = 0; scat(st, n); scat(st, nplen == 1 ? " character" : " characters");
     draw_text(F_UI, x + 4, ay + AH - 14, st, 0x8E99A2, 230);
-    text_r(F_UI, x + w, ay + AH - 14, "Esc = close", 0x6C7A84, 220);
+    if (np_msg[0]) text_c(F_UI, ax + AW / 2, ay + AH - 14, np_msg, 0xF2B84B, 245);
+    text_r(F_UI, x + w, ay + AH - 14, "Ctrl+S save", 0x6C7A84, 220);
+}
+
+/* --------------------------------------------------------------- Explorer */
+static u32 ex_dir = FS_ROOT, ex_stk[12];
+static char ex_nm[12][28];
+static int ex_dep, ex_n, ex_sel = -1, ex_top, ex_mode, ex_edn, ex_ready, ex_clk_i = -1, ex_clip_ok, ex_fresh;
+static char ex_ed[32], ex_clip_nm[28];
+static const char *ex_msg = "";
+static u32 ex_clk_t, ex_clip_len;
+static const char *EX_BL[7] = { "Up", "New folder", "New file", "Rename", "Delete", "Copy", "Paste" };
+static const int   EX_BW[7] = { 60, 120, 100, 100, 90, 80, 80 };
+
+static void ex_load(void) {
+    ex_n = fs_state == 1 ? fs_list(ex_dir, EX_E, EX_MAXE) : 0;
+    if (ex_n < 0) ex_n = 0;
+    if (ex_sel >= ex_n) ex_sel = ex_n - 1;
+    if (ex_top > ex_n - EX_ROWS) ex_top = ex_n - EX_ROWS;
+    if (ex_top < 0) ex_top = 0;
+}
+static void ex_show(int i) { if (i < 0) return; if (i < ex_top) ex_top = i; if (i >= ex_top + EX_ROWS) ex_top = i - EX_ROWS + 1; }
+static void ex_pick(const char *nm) { int i; for (i = 0; i < ex_n; i++) if (streq(EX_E[i].name, nm)) { ex_sel = i; ex_show(i); return; } }
+static void ex_go(int d) {
+    if (d < 0) d = 0;
+    if (d > ex_dep) d = ex_dep;
+    ex_dep = d; ex_dir = d ? ex_stk[d - 1] : FS_ROOT; ex_sel = -1; ex_top = 0; ex_msg = ""; ex_mode = 0; ex_load();
+}
+static int ex_open(int i) {                                             /* 1 = redraw, 2 = already redrawn */
+    struct fs_ent_ *e; const char *err; int k;
+    if (i < 0 || i >= ex_n) return 0;
+    e = &EX_E[i];
+    if (e->type == FS_DIR) {
+        if (ex_dep >= 12) { ex_msg = "Folders are nested too deep"; return 1; }
+        for (k = 0; k < 27 && e->name[k]; k++) ex_nm[ex_dep][k] = e->name[k];
+        ex_nm[ex_dep][k] = 0;
+        ex_stk[ex_dep] = e->ino; ex_dep++; ex_dir = e->ino; ex_sel = -1; ex_top = 0; ex_msg = ""; ex_load();
+        return 1;
+    }
+    err = np_load(e->ino, e->name, ex_dir);
+    if (err) { ex_msg = err; return 1; }
+    launch(1);
+    return 2;
+}
+static void ex_begin(int m) {
+    ex_msg = "";
+    if ((m == 3 || m == 4) && (ex_sel < 0 || ex_sel >= ex_n)) { ex_msg = "Select a file or folder first"; return; }
+    ex_mode = m; ex_ed[0] = 0;
+    scat(ex_ed, m == 1 ? "New folder" : m == 2 ? "New file.txt" : m == 3 ? EX_E[ex_sel].name : "");
+    ex_edn = slen(ex_ed); ex_fresh = 1;
+}
+static void ex_commit(void) {
+    int r = 0; char nm[32];
+    ex_ed[ex_edn] = 0;
+    if (ex_mode == 1) r = fs_create(ex_dir, ex_ed, FS_DIR);
+    else if (ex_mode == 2) r = fs_create(ex_dir, ex_ed, FS_FILE);
+    else if (ex_mode == 3) r = fs_rename(ex_dir, EX_E[ex_sel].name, ex_ed);
+    else if (ex_mode == 4) { nm[0] = 0; scat(nm, EX_E[ex_sel].name); r = fs_remove(ex_dir, nm); if (np_ino && np_dir == ex_dir && streq(nm, np_name)) np_ino = 0; }
+    if (r < 0) { ex_msg = fs_err(r); if (ex_mode == 4) ex_mode = 0; return; }
+    nm[0] = 0; scat(nm, ex_ed);
+    { int m = ex_mode; ex_mode = 0; ex_msg = m == 4 ? "Deleted" : ""; ex_load(); if (m != 4) ex_pick(nm); }
+}
+static void ex_edit_key(int c) {
+    if (c == 27) { ex_mode = 0; ex_msg = ""; }
+    else if (c == 10) ex_commit();
+    else if (ex_mode == 4) { }
+    else if (c == 8) { ex_fresh = 0; if (ex_edn) ex_ed[--ex_edn] = 0; }
+    else if (c >= 32 && c < 127) { if (ex_fresh) { ex_edn = 0; ex_ed[0] = 0; } if (ex_edn < 27) { ex_ed[ex_edn++] = (char)c; ex_ed[ex_edn] = 0; } ex_fresh = 0; }
+}
+static void ex_copy(void) {
+    struct fs_ent_ *e;
+    if (ex_sel < 0 || ex_sel >= ex_n) { ex_msg = "Select a file first"; return; }
+    e = &EX_E[ex_sel];
+    if (e->type != FS_FILE) { ex_msg = "Only files can be copied"; return; }
+    if (e->size > 65536u) { ex_msg = "File is too big to copy (max 64 KB)"; return; }
+    { int n = fs_read(e->ino, EX_CLIP, 65536); if (n < 0) { ex_msg = "Disk error"; return; } ex_clip_len = (u32)n; }
+    ex_clip_nm[0] = 0; scat(ex_clip_nm, e->name); ex_clip_ok = 1; ex_msg = "Copied";
+}
+static void ex_paste(void) {
+    int k, r = 0; char c[48], n[12];
+    if (!ex_clip_ok) { ex_msg = "Nothing to paste"; return; }
+    for (k = 1; k < 30; k++) {
+        c[0] = 0;
+        if (k == 1) scat(c, "Copy of "); else { scat(c, "Copy "); u2s(n, (u32)k, 1); scat(c, n); scat(c, " of "); }
+        scat(c, ex_clip_nm); c[27] = 0;
+        r = fs_create(ex_dir, c, FS_FILE);
+        if (r != FS_EEXIST) break;
+    }
+    if (r < 0) { ex_msg = fs_err(r); return; }
+    { int w = fs_write_file((u32)r, EX_CLIP, ex_clip_len); if (w < 0) { fs_remove(ex_dir, c); ex_msg = fs_err(w); ex_load(); return; } }
+    ex_msg = "Pasted"; ex_load(); ex_pick(c);
+}
+static int ex_key(int c) {                                              /* 0 nothing, 1 redraw, 2 already redrawn */
+    if (fs_state != 1) return 0;
+    if (c == 0x110) { if (ex_sel > 0) ex_sel--; else if (ex_sel < 0 && ex_n) ex_sel = 0; ex_show(ex_sel); return 1; }
+    if (c == 0x111) { if (ex_sel < ex_n - 1) ex_sel++; ex_show(ex_sel); return 1; }
+    if (c == 0x112) { ex_sel -= EX_ROWS; if (ex_sel < 0) ex_sel = ex_n ? 0 : -1; ex_show(ex_sel); return 1; }
+    if (c == 0x113) { ex_sel += EX_ROWS; if (ex_sel > ex_n - 1) ex_sel = ex_n - 1; ex_show(ex_sel); return 1; }
+    if (c == 8) { ex_go(ex_dep - 1); return 1; }
+    if (c == 10) return ex_sel >= 0 ? ex_open(ex_sel) : 0;
+    if (c == 0x114) { ex_begin(4); return 1; }
+    if (c == 0x115) { ex_begin(3); return 1; }
+    if (c == CTRL('c')) { ex_copy(); return 1; }
+    if (c == CTRL('v')) { ex_paste(); return 1; }
+    return 0;
+}
+static const char *ex_seg(int k) { return k == 0 ? "Home" : ex_nm[k - 1]; }
+static void ex_crumb_pos(int k, int *cx, int *cw) {
+    int i, x = 16 + 14 + text_w(F_UI, "This PC  >  ");
+    for (i = 0; i < k; i++) x += text_w(F_UI, ex_seg(i)) + text_w(F_UI, "  >  ");
+    *cx = x; *cw = text_w(F_UI, ex_seg(k));
+}
+static int ex_btn_on(int i) {
+    switch (i) {
+    case 0: return ex_dep > 0;
+    case 3: case 4: return ex_sel >= 0;
+    case 5: return ex_sel >= 0 && ex_sel < ex_n && EX_E[ex_sel].type == FS_FILE;
+    case 6: return ex_clip_ok;
+    }
+    return 1;
+}
+static int ex_click(int rx, int ry) {                                   /* 1 = redraw, 2 = already redrawn */
+    int i, bx = 16;
+    if (fs_state != 1) return 1;
+    if (ry >= 130 && ry < 164 && ex_mode) {
+        if (inrect(rx, ry, AW - 106, 130, 90, 34)) { ex_mode = 0; ex_msg = ""; }
+        else if (inrect(rx, ry, AW - 204, 130, 90, 34)) ex_commit();
+        return 1;
+    }
+    if (ex_mode) return 1;
+    if (ry >= 52 && ry < 86) {
+        for (i = 0; i < 7; i++) {
+            if (rx >= bx && rx < bx + EX_BW[i]) {
+                if (!ex_btn_on(i)) { ex_msg = i == 6 ? "Nothing to paste" : i == 0 ? "" : "Select a file or folder first"; break; }
+                ex_msg = "";
+                if (i == 0) ex_go(ex_dep - 1); else if (i == 1) ex_begin(1); else if (i == 2) ex_begin(2); else if (i == 3) ex_begin(3);
+                else if (i == 4) ex_begin(4); else if (i == 5) ex_copy(); else ex_paste();
+                break;
+            }
+            bx += EX_BW[i] + 8;
+        }
+        return 1;
+    }
+    if (ry >= 94 && ry < 128) {
+        for (i = 0; i < ex_dep; i++) { int cx, cw; ex_crumb_pos(i, &cx, &cw); if (rx >= cx - 6 && rx < cx + cw + 6) { ex_go(i); return 1; } }
+        return 1;
+    }
+    if (ry >= EX_RY0 && ry < EX_RY0 + EX_ROWS * EX_RH) {
+        if (rx >= AW - 34) { if (ry < EX_RY0 + EX_ROWS * EX_RH / 2) ex_top -= EX_ROWS; else ex_top += EX_ROWS; if (ex_top > ex_n - EX_ROWS) ex_top = ex_n - EX_ROWS; if (ex_top < 0) ex_top = 0; return 1; }
+        i = ex_top + (ry - EX_RY0) / EX_RH;
+        if (i < ex_n) {
+            u32 now = ms_now();
+            if (i == ex_clk_i && now - ex_clk_t < EX_DBL) { ex_clk_i = -1; return ex_open(i); }
+            ex_sel = i; ex_clk_i = i; ex_clk_t = now; ex_msg = "";
+        } else { ex_sel = -1; ex_clk_i = -1; }
+    }
+    return 1;
+}
+static void app_explorer(void) {
+    int i, bx, x = ax + 16, cw = AW - 32;
+    char b[40], n[12];
+    if (fs_state != 1) {
+        text_c(F_BIG, ax + AW / 2, ay + 250, fs_state < 0 ? "This is not a Nexora data disk" : "No data disk found", 0xFFFFFF, 245);
+        text_c(F_UI, ax + AW / 2, ay + 300, fs_state < 0 ? "The second disk holds something else, so it was left untouched." : "Start Nexora with  make run  and a data disk is created for you.", 0xAFC0C8, 235);
+        return;
+    }
+    if (!ex_ready) { ex_ready = 1; ex_load(); }
+    bx = x;
+    for (i = 0; i < 7; i++) { fs_btn(bx, ay + 52, EX_BW[i], EX_BL[i], ex_btn_on(i) && !ex_mode, i == 4 && ex_btn_on(i) && !ex_mode ? 0xC8454D : 0); bx += EX_BW[i] + 8; }
+    rrect(x, ay + 94, cw, 34, 8, 0xFFFFFF, 14);
+    draw_text(F_UI, x + 14, ay + 118, "This PC  >  ", 0x8E99A2, 240);
+    for (i = 0; i <= ex_dep; i++) {
+        int cx, cwid; ex_crumb_pos(i, &cx, &cwid);
+        draw_text(F_UI, ax + cx, ay + 118, ex_seg(i), i == ex_dep ? 0xFFFFFF : 0xAFC0C8, 250);
+        if (i < ex_dep) draw_text(F_UI, ax + cx + cwid, ay + 118, "  >  ", 0x8E99A2, 240);
+    }
+    if (ex_mode) {
+        rrect(x, ay + 130, cw, 34, 8, ex_mode == 4 ? 0xC8454D : ui_acc, 45);
+        if (ex_mode == 4) {
+            b[0] = 0; scat(b, "Delete \""); scat(b, EX_E[ex_sel].name); scat(b, "\" for good?");
+            text_fit(F_UI, x + 14, ay + 154, b, cw - 220, 0xFFFFFF, 250);
+            fs_btn(ax + AW - 204, ay + 130, 90, "Delete", 1, 0xC8454D);
+        } else {
+            draw_text(F_UI, x + 14, ay + 154, ex_mode == 1 ? "Folder name:" : ex_mode == 2 ? "File name:" : "Rename to:", 0xDDE6EA, 245);
+            rrect(x + 176, ay + 133, cw - 176 - 210, 28, 6, 0x04080B, 230);
+            { int tx = draw_text(F_UI, x + 186, ay + 154, ex_ed, 0xFFFFFF, 250); fill_rect(tx + 1, ay + 137, 2, 20, ui_acc, 256); }
+            fs_btn(ax + AW - 204, ay + 130, 90, "OK", 1, 0);
+        }
+        fs_btn(ax + AW - 106, ay + 130, 90, "Cancel", 1, 0);
+    } else {
+        draw_text(F_UI, x + 62, ay + 154, "Name", 0x8E99A2, 235); draw_text(F_UI, x + 430, ay + 154, "Type", 0x8E99A2, 235);
+        text_r(F_UI, x + 600, ay + 154, "Size", 0x8E99A2, 235); draw_text(F_UI, x + 635, ay + 154, "Modified", 0x8E99A2, 235);
+    }
+    for (i = 0; i < EX_ROWS && ex_top + i < ex_n; i++) {
+        struct fs_ent_ *e = &EX_E[ex_top + i]; int ry = ay + EX_RY0 + i * EX_RH, sel = ex_top + i == ex_sel, isd = e->type == FS_DIR;
+        if (sel) rrect(x, ry, cw - 12, EX_RH - 4, 8, ui_acc, 75); else if (i & 1) rrect(x, ry, cw - 12, EX_RH - 4, 8, 0xFFFFFF, 6);
+        if (isd) { rrect(x + 16, ry + 6, 14, 8, 3, 0xF2B84B, 256); rrect(x + 16, ry + 10, 28, 18, 5, 0xFFD36E, 256); }
+        else { rrect(x + 21, ry + 4, 20, 26, 4, 0xDCE6EC, 245); fill_rect(x + 25, ry + 12, 12, 2, 0x8E99A2, 200); fill_rect(x + 25, ry + 18, 12, 2, 0x8E99A2, 200); fill_rect(x + 25, ry + 24, 8, 2, 0x8E99A2, 200); }
+        text_fit(F_UI, x + 62, ry + 25, e->name, 350, 0xFFFFFF, 250);
+        draw_text(F_UI, x + 430, ry + 25, isd ? "Folder" : "File", 0xAFC0C8, 240);
+        if (!isd) { fmt_size(b, e->size); text_r(F_UI, x + 600, ry + 25, b, 0xAFC0C8, 240); }
+        fmt_date(b, e->mtime); draw_text(F_UI, x + 635, ry + 25, b, 0xAFC0C8, 235);
+    }
+    if (!ex_n) text_c(F_UI, ax + AW / 2, ay + EX_RY0 + 120, "This folder is empty", 0x6C7A84, 235);
+    if (ex_n > EX_ROWS) {
+        int th = EX_ROWS * EX_RH * EX_ROWS / ex_n, tr = EX_ROWS * EX_RH - 8 - th;
+        rrect(x + cw - 8, ay + EX_RY0 + 4 + tr * ex_top / (ex_n - EX_ROWS), 5, th, 3, 0xFFFFFF, 70);
+    }
+    u2s(n, (u32)ex_n, 1); b[0] = 0; scat(b, n); scat(b, ex_n == 1 ? " item   |   " : " items   |   ");
+    { char f[24]; fmt_size(f, fs_free_bytes()); scat(b, f); scat(b, " free of "); fmt_size(f, fs_total_bytes()); scat(b, f); }
+    draw_text(F_UI, x + 4, ay + AH - 14, b, 0x8E99A2, 230);
+    if (ex_msg[0]) text_r(F_UI, x + cw, ay + AH - 14, ex_msg, 0xF2B84B, 245);
 }
 static void app_terminal(void) {
     int x = ax + 16, y = ay + 56, w = AW - 32, h = AH - 72, i, tx; char p[100];
@@ -1783,20 +2536,6 @@ static void app_calc(void) {
             else rrect(bx, by, CBW, CBH, 14, 0xFFFFFF, hit ? 56 : 28);
             text_c(F_BIG, bx + CBW / 2, by + CBH / 2 + 12, lab, k == '=' ? 0x06141A : 0xFFFFFF, 256);
         }
-}
-static void app_explorer(void) {
-    static const char *FN[6] = { "Documents", "Downloads", "Pictures", "Music", "Videos", "Desktop" };
-    int i, x = ax + 16, y = ay + 56;
-    rrect(x, y, AW - 32, 40, 10, 0xFFFFFF, 16);
-    draw_text(F_UI, x + 16, y + 28, "This PC  >  Home", 0xDDE6EA, 245);
-    for (i = 0; i < 6; i++) {
-        int cx = ax + 40 + (i % 3) * 244, cy = ay + 120 + (i / 3) * 170;
-        rrect(cx, cy, 224, 150, 14, 0xFFFFFF, 14);
-        rrect(cx + 62, cy + 22, 44, 20, 6, 0xF2B84B, 256);
-        rrect(cx + 62, cy + 32, 100, 66, 8, 0xFFD36E, 256);
-        text_c(F_UI, cx + 112, cy + 130, FN[i], 0xFFFFFF, 245);
-    }
-    draw_text(F_UI, x + 4, ay + AH - 14, "File system support is coming soon.", 0x8E99A2, 230);
 }
 static void dyn_redraw(void);
 static void refresh_all(void);
@@ -2377,7 +3116,9 @@ static void settings_click(int rx, int ry) {
     dyn_redraw();
 }
 static void draw_app(void) {
-    win_frame(ax, ay, AW, AH, APPN[open_app], win_glass ? 238 : 256);
+    static char wt[56]; const char *tt = APPN[open_app];
+    if (open_app == 1) { wt[0] = 0; scat(wt, "Notepad - "); scat(wt, np_name[0] ? np_name : "Untitled"); if (np_dirty) scat(wt, " *"); tt = wt; }
+    win_frame(ax, ay, AW, AH, tt, win_glass ? 238 : 256);
     switch (open_app) {
     case 0: app_explorer(); break;
     case 1: app_notepad(); break;
@@ -2421,9 +3162,66 @@ static void anim_rect(const u32 *from, int rx, int ry, int w, int h, u32 t) {
         put_row(ry + j, rx, arow, w);
     }
 }
+/* ---- Mac-style window animation: the window picture is scaled around its centre (or flies to / from the dock icon) and fades ---- */
+static int anim_dock = -1;                          /* dock icon the window flies to / from; -1 = just pop in place */
+static const u8 WINSET[14] = { 10, 8, 6, 5, 4, 3, 2, 2, 1, 1, 1, 0, 0, 0 };     /* rounded corner, in pixels */
+static void win_anim_frame(const u32 *wi, int ww, int wh, int rx, int ry, int rw, int rh, int dx, int dy, int dw, int dh, u32 a) {
+    int j, i;
+    u32 sxs = ((u32)ww << 16) / (u32)dw, sys = ((u32)wh << 16) / (u32)dh;
+    for (j = 0; j < rh; j++) {
+        int y = ry + j;
+        memcpy(arow, BACK + (u32)y * (u32)W + (u32)rx, (unsigned)rw * 4);
+        if (y >= dy && y < dy + dh) {
+            int sy = (int)(((u32)(y - dy) * sys) >> 16), inset = 0, x0 = dx < rx ? rx : dx, x1 = dx + dw > rx + rw ? rx + rw : dx + dw;
+            const u32 *srow;
+            if (sy >= wh) sy = wh - 1;
+            srow = wi + (u32)sy * (u32)ww;
+            if (sy < 14) inset = WINSET[sy]; else if (sy >= wh - 14) inset = WINSET[wh - 1 - sy];
+            for (i = x0; i < x1; i++) {
+                int sx = (int)(((u32)(i - dx) * sxs) >> 16);
+                if (sx < inset || sx >= ww - inset) continue;
+                arow[i - rx] = a >= 256 ? srow[sx] : mix(arow[i - rx], srow[sx], a);
+            }
+        }
+        overlay_cursor_row(arow, rx, y, rw);
+        put_row(y, rx, arow, rw);
+    }
+}
+/* wi = picture of the window (ww x wh) shown at wx,wy.  BACK holds the scene around it.  opening: grow in, else shrink out. */
+static void win_anim(const u32 *wi, int wx, int wy, int ww, int wh, int opening, int dock, u32 dur) {
+    int rx = wx, ry = wy, rx1 = wx + ww, ry1 = wy + wh, wcx = wx + ww / 2, wcy = wy + wh / 2, dcx = wcx, dcy = wcy, j;
+    u32 t0 = ms_now(), e;
+    if (dock >= 0) {
+        tb_icon(dock, &dcx, &dcy);
+        if (dcx - 40 < rx) rx = dcx - 40; if (dcy - 40 < ry) ry = dcy - 40; if (dcx + 40 > rx1) rx1 = dcx + 40; if (dcy + 40 > ry1) ry1 = dcy + 40;
+    }
+    if (rx < 0) rx = 0; if (ry < 0) ry = 0; if (rx1 > W) rx1 = W; if (ry1 > H) ry1 = H;
+    while ((e = ms_now() - t0) < dur) {
+        u32 f0 = ms_now(), p = e * 256 / dur, u = 256 - p, g, a, sc; int cx, cy, dw, dh;
+        if (dock >= 0) {
+            u32 sm = (p * p * (768 - 2 * p)) >> 16;                      /* smoothstep */
+            g = opening ? 256 - sm : sm;
+            sc = 256 - ((226u * g) >> 8);
+            cx = wcx + (dcx - wcx) * (int)g / 256; cy = wcy + (dcy - wcy) * (int)g / 256;
+            a = 256 - ((200u * g) >> 8);
+        } else {
+            u32 eo = 256 - ((u * u * u) >> 16);                          /* ease-out cubic */
+            g = opening ? 256 - eo : eo;
+            sc = 256 - ((24u * g) >> 8);
+            cx = wcx; cy = wcy; a = 256 - g;
+        }
+        dw = (int)(((u32)ww * sc) >> 8); dh = (int)(((u32)wh * sc) >> 8);
+        if (dw < 1) dw = 1; if (dh < 1) dh = 1;
+        win_anim_frame(wi, ww, wh, rx, ry, rx1 - rx, ry1 - ry, cx - dw / 2, cy - dh / 2, dw, dh, a);
+        frame_wait(f0, 8);
+    }
+    if (opening) for (j = 0; j < wh; j++) memcpy(BACK + (u32)(wy + j) * (u32)W + (u32)wx, wi + (u32)j * (u32)ww, (unsigned)ww * 4);
+    present(rx, ry, rx1 - rx, ry1 - ry);
+}
 static void dyn_redraw_ex(int anim_app, int anim_menu) {
     int mx_, my_, mw_, mh_, lx, ly, lw, lh, tx, ty, tw, th, ar_x = 0, ar_y = 0, ar_w = AW, ar_h = AH;
-    u32 *sv_app = TMP, *sv_menu = TMP + 500000, dur = 170u * ANM[anim_lvl] / 100; int j;
+    u32 *sv_app = AN, *wimg = AN + 700000, *sv_menu = AN + 1400000, dur = 170u * ANM[anim_lvl] / 100; int j, wmode = 0, dock = anim_dock;
+    anim_dock = -1;
     if (!dur) { anim_app = 0; anim_menu = 0; }
     menu_rect(&mx_, &my_, &mw_, &mh_); lb_rect(&lx, &ly, &lw, &lh); tb_rect(&tx, &ty, &tw, &th);
     mx_ -= 4; my_ -= 4; mw_ += 8; mh_ += 8;
@@ -2432,6 +3230,7 @@ static void dyn_redraw_ex(int anim_app, int anim_menu) {
         if (ar_x < 0 || ar_y < 0 || ar_x + ar_w > W || ar_y + ar_h > H) anim_app = 0;
         if (dr_w && (dr_w != ar_w || dr_h != ar_h)) anim_app = 0;      /* window changes size (Settings <-> other app): no fade, just redraw */
     }
+    if (anim_app) wmode = open_app >= 0 ? (dr_w ? 1 : 2) : 3;        /* 1 cross-fade, 2 window opens, 3 window closes / minimizes */
     if (anim_menu && (mx_ < 0 || my_ < 0 || mx_ + mw_ > W || my_ + mh_ > H)) anim_menu = 0;
     if (anim_app)  for (j = 0; j < ar_h; j++) memcpy(sv_app + (u32)j * (u32)ar_w, BACK + (u32)(ar_y + j) * (u32)W + (u32)ar_x, (unsigned)ar_w * 4);
     if (anim_menu) for (j = 0; j < mh_; j++) memcpy(sv_menu + (u32)j * (u32)mw_, BACK + (u32)(my_ + j) * (u32)W + (u32)mx_, (unsigned)mw_ * 4);
@@ -2446,7 +3245,21 @@ static void dyn_redraw_ex(int anim_app, int anim_menu) {
     present(tx - 4, ty - 4, tw + 8, th + 8);
     if (dr_w && !anim_app) present(dr_x, dr_y, dr_w, dr_h);
     if (open_app >= 0 && !anim_app) present(ax, ay, AW, AH);
-    if (anim_app || anim_menu) {                     /* ease-out fade, about 170 ms */
+    if (wmode >= 2) {                                /* window pop: the menu (if any) fades first, then the window scales */
+        u32 wd = (dock >= 0 ? 320u : wmode == 2 ? 240u : 180u) * ANM[anim_lvl] / 100;
+        if (anim_menu) {
+            u32 t0 = ms_now(), e, md = 150u * ANM[anim_lvl] / 100;
+            while ((e = ms_now() - t0) < md) { u32 f0 = ms_now(), u = 256 - e * 256 / md; anim_rect(sv_menu, mx_, my_, mw_, mh_, 256 - ((u * u) >> 8)); frame_wait(f0, 8); }
+            present(mx_, my_, mw_, mh_); anim_menu = 0;
+        }
+        if (wmode == 2) {                            /* BACK has the finished window: keep it, show the old picture under it while it grows */
+            for (j = 0; j < ar_h; j++) memcpy(wimg + (u32)j * (u32)ar_w, BACK + (u32)(ar_y + j) * (u32)W + (u32)ar_x, (unsigned)ar_w * 4);
+            for (j = 0; j < ar_h; j++) memcpy(BACK + (u32)(ar_y + j) * (u32)W + (u32)ar_x, sv_app + (u32)j * (u32)ar_w, (unsigned)ar_w * 4);
+            win_anim(wimg, ar_x, ar_y, ar_w, ar_h, 1, dock, wd);
+        } else win_anim(sv_app, ar_x, ar_y, ar_w, ar_h, 0, dock, wd);
+        anim_app = 0;
+    }
+    if (anim_app || anim_menu) {                     /* ease-out cross-fade, about 170 ms */
         u32 t0 = ms_now(), e;
         while ((e = ms_now() - t0) < dur) {
             u32 f0 = ms_now(), u = 256 - e * 256 / dur, t;
@@ -2515,7 +3328,8 @@ static void refresh_all(void) { build_desk(); memcpy(SCR, BACK, (unsigned)W * H 
 /* ---- actions ---- */
 static void launch(int i) {
     int first = open_app < 0;
-    aw_ = i == 4 ? 1000 : 780; ah_ = i == 4 ? 680 : 520;
+    aw_ = i == 4 ? 1000 : i < 2 ? 900 : 780; ah_ = i == 4 ? 680 : i < 2 ? 620 : 520;
+    if (i == 0 && fs_state == 1) ex_load();
     if (first) { ax = (W - AW) / 2; ay = i == 4 ? 80 : 110; }
     if (ax + AW > W) ax = W - AW; if (ax < 0) ax = 0;
     if (ay + AH > H - 8) ay = H - AH - 8; if (ay < 52) ay = 52;
@@ -2536,6 +3350,10 @@ static void app_click(int rx, int ry) {
         if (rx >= gx && ry >= gy && c < 4 && r < 4 && (rx - gx) % (CBW + CBG) < CBW && (ry - gy) % (CBH + CBG) < CBH) { calc_key(CB[r][c]); dyn_redraw(); }
     } else if (open_app == 4) {
         settings_click(rx, ry);
+    } else if (open_app == 0) {
+        if (ex_click(rx, ry) != 2) dyn_redraw();
+    } else if (open_app == 1) {
+        if (np_click(rx, ry) != 2) dyn_redraw();
     }
 }
 static void desk_click(int px, int py) {
@@ -2545,15 +3363,15 @@ static void desk_click(int px, int py) {
         if (py < ay + 44) {
             if (px >= ax + AW - 40) { open_app = -1; dyn_redraw_ex(1, 0); }
             else if (px >= ax + AW - 72) { }
-            else if (px >= ax + AW - 104) { open_app = -1; dyn_redraw_ex(1, 0); }
+            else if (px >= ax + AW - 104) { anim_dock = open_app < 5 ? open_app : -1; open_app = -1; dyn_redraw_ex(1, 0); }
             else { drag = 1; dgx = px - ax; dgy = py - ay; }
         } else app_click(px - ax, py - ay);
         return;
     }
     i = tb_hit(px, py);
     if (i >= 0) {
-        if (i < NAPPS) launch(i);
-        else if (i == 5) show_desktop();
+        if (i < NAPPS) { if (open_app < 0) anim_dock = i; launch(i); }
+        else if (i == 5) { if (open_app >= 0 && open_app < 5) anim_dock = open_app; show_desktop(); }
         else if (i == 6) { sfocus = 1; menu_open = 0; dyn_redraw(); }
         else if (i == 8) { show_w ^= 1; st_dirty = 1; refresh_all(); }
         else if (i == 9) { clock24 ^= 1; st_dirty = 1; refresh_all(); }
@@ -2628,6 +3446,8 @@ static int desk_key(int c) {
         else if (c >= 32 && c < 127 && edn < 20) { edbuf[edn++] = (char)c; edbuf[edn] = 0; }
         dyn_redraw(); return 0;
     }
+    if (open_app == 0 && ex_mode) { ex_edit_key(c); dyn_redraw(); return 0; }
+    if (open_app == 1 && np_mode) { np_edit_key(c); dyn_redraw(); return 0; }
     if (c == 27) {
         { int aa = 0, am = 0;
           if (sfocus) { sfocus = 0; sn = 0; sbuf[0] = 0; }
@@ -2642,12 +3462,8 @@ static int desk_key(int c) {
         else if (c >= 32 && c < 127 && sn < 22) { sbuf[sn++] = (char)c; sbuf[sn] = 0; }
         dyn_redraw(); return 0;
     }
-    if (open_app == 1) {
-        if (c == 8) { if (nplen) nplen--; }
-        else if (c == 10 || (c >= 32 && c < 127)) { if (nplen < (int)sizeof(npbuf) - 1) npbuf[nplen++] = (char)c; }
-        else return 0;
-        dyn_redraw(); return 0;
-    }
+    if (open_app == 0) { int r = ex_key(c); if (r == 1) dyn_redraw(); return 0; }
+    if (open_app == 1) { int r = np_key(c); if (r == 1) dyn_redraw(); return 0; }
     if (open_app == 3) {
         if (c == 10) term_exec();
         else if (c == 8) { if (tinn) tin[--tinn] = 0; }
@@ -2679,7 +3495,7 @@ static void desktop_screen(void) {
     build_desk(); draw_dyn_layers();
     crossfade(380);
     refresh_all();                                           /* SCR = clean desktop, then draw layers */
-    kb_shift = 0; kb_ext = 0; cur_on = 0; mouse_reset();
+    kb_shift = 0; kb_ext = 0; kb_ctrl = 0; cur_on = 0; mouse_reset();
     mx = W / 2; my = H / 2; cursor_draw();
     SNAP("desk0");
     pf_last = ms_now(); last_input = pf_last;
