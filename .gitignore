@@ -38,3 +38,10 @@ k_orig*.c
 t_orig
 part_*.c
 kernel_mouse_v1.c
+kernel_backup_*.c
+k_orig*.c
+t_orig
+part_*.c
+kernel_mouse_v1.c
+0[1-6]_*.jpg
+Gemini_Generated_Image_*.jpg
