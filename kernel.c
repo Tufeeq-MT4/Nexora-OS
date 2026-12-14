@@ -1653,6 +1653,7 @@ static void hyper_sig(char *out) {                   /* CPUID hypervisor name: K
 }
 static void text_fit(const u8 *f, int x, int yb, const char *s, int maxw, u32 col, u32 a) {
     char buf[64]; int n = 0;
+    buf[0] = 0;                                      /* an empty string must stay empty */
     while (s[n] && n < 60) { buf[n] = s[n]; buf[n + 1] = 0; if (text_w(f, buf) > maxw) { buf[n] = 0; if (n > 3) { buf[n - 1] = buf[n - 2] = buf[n - 3] = '.'; } break; } n++; }
     draw_text(f, x, yb, buf, col, a);
 }
@@ -1835,14 +1836,15 @@ static void lock_screen(void) {
 /* ======================================================================
  *  SCENE 4 : DESKTOP  (top bar, widgets, windows, start menu, taskbar, apps)
  * ====================================================================== */
-#define NAPPS 5
+#define NAPPS 6
+#define TB_DESK 12                      /* taskbar hit id of the Desktop button (0..NAPPS-1 are the apps) */
 static int aw_ = 780, ah_ = 520;                  /* window size of the app that is open (Settings is bigger) */
 #define AW aw_
 #define AH ah_
-static const char *APPN[NAPPS] = { "Explorer", "Notepad", "Calculator", "Terminal", "Settings" };
-static const char *APPS[NAPPS] = { "Files", "Notepad", "Calc", "Terminal", "Settings" };
-static const u32 IC1[NAPPS] = { 0x4FA3FF, 0xFFC371, 0x7CF29C, 0x3A3F4A, 0xFF7AA8 };
-static const u32 IC2[NAPPS] = { 0x2B6BE0, 0xF08A24, 0x1FA2A0, 0x0E1014, 0x7A5CFF };
+static const char *APPN[NAPPS] = { "Explorer", "Notepad", "Calculator", "Terminal", "Settings", "Task Manager" };
+static const char *APPS[NAPPS] = { "Files", "Notepad", "Calc", "Terminal", "Settings", "Tasks" };
+static const u32 IC1[NAPPS] = { 0x4FA3FF, 0xFFC371, 0x7CF29C, 0x3A3F4A, 0xFF7AA8, 0x5CE1C6 };
+static const u32 IC2[NAPPS] = { 0x2B6BE0, 0xF08A24, 0x1FA2A0, 0x0E1014, 0x7A5CFF, 0x1E7F9C };
 
 /* ---- desktop state ---- */
 static int open_app = -1, menu_open = 1, ax, ay, drag, dgx, dgy, hov_menu = -1, hov_tb = -1;
@@ -1859,13 +1861,13 @@ static s32 cacc, cval; static int cop, cnew = 1, cerr;
 /* ---- geometry ---- */
 static void lb_geom(int *cx, int *cy, int *r) { *cx = 56 + 62; *cy = H - 112; *r = 62; }
 static void menu_rect(int *x, int *y, int *w, int *h) { *x = 56; *w = 290; *h = NAPPS * 64 + 24; *y = (H - 112 - 62 + 24) - *h; }
-static void tb_rect(int *x, int *y, int *w, int *h) { *w = 1500; if (*w > W - 420) *w = W - 420; *x = (W - *w) / 2; *y = H - 140; *h = 96; }
+static void tb_rect(int *x, int *y, int *w, int *h) { *w = 1540; if (*w > W - 360) *w = W - 360; *x = (W - *w) / 2; *y = H - 140; *h = 96; }
 static void tb_search(int *x, int *y, int *w, int *h) { int px, py, pw, ph; tb_rect(&px, &py, &pw, &ph); *x = px + 140; *y = py + 22; *w = 250; *h = 52; }
-static void tb_icon(int i, int *cx, int *cy) { int px, py, pw, ph; tb_rect(&px, &py, &pw, &ph); *cx = px + 414 + 48 + i * 96; *cy = py + 34; }
-static void tb_tog(int i, int *cx, int *cy)  { int px, py, pw, ph; tb_rect(&px, &py, &pw, &ph); *cx = px + 914 + 52 + i * 104; *cy = py + 36; }
-static void tb_sld(int i, int *x, int *y)    { int px, py, pw, ph; tb_rect(&px, &py, &pw, &ph); *x = px + 1138 + i * 124 + 13; *y = py + 36; }   /* track is 98 px wide */
-static void tb_desk(int *cx, int *cy)        { int px, py, pw, ph; tb_rect(&px, &py, &pw, &ph); *cx = px + 1402 + 48; *cy = py + 34; }
-/* what is under (qx,qy): 0..4 app, 5 desktop, 6 search, 7 clock, 8/9 toggles, 10/11 sliders, -1 nothing */
+static void tb_icon(int i, int *cx, int *cy) { int px, py, pw, ph; tb_rect(&px, &py, &pw, &ph); *cx = px + 414 + 43 + i * 86; *cy = py + 34; }
+static void tb_tog(int i, int *cx, int *cy)  { int px, py, pw, ph; tb_rect(&px, &py, &pw, &ph); *cx = px + 950 + 52 + i * 104; *cy = py + 36; }
+static void tb_sld(int i, int *x, int *y)    { int px, py, pw, ph; tb_rect(&px, &py, &pw, &ph); *x = px + 1174 + i * 124 + 13; *y = py + 36; }   /* track is 98 px wide */
+static void tb_desk(int *cx, int *cy)        { int px, py, pw, ph; tb_rect(&px, &py, &pw, &ph); *cx = px + 1438 + 48; *cy = py + 34; }
+/* what is under (qx,qy): 0..5 app, 12 desktop, 6 search, 7 clock, 8/9 toggles, 10/11 sliders, -1 nothing */
 static int tb_hit(int qx, int qy) {
     int px, py, pw, ph, rx;
     tb_rect(&px, &py, &pw, &ph);
@@ -1873,10 +1875,10 @@ static int tb_hit(int qx, int qy) {
     rx = qx - px;
     if (rx < 120) return 7;
     if (rx >= 140 && rx < 390) return (qy >= py + 22 && qy < py + 74) ? 6 : -1;
-    if (rx >= 414 && rx < 894) return (rx - 414) / 96;
-    if (rx >= 914 && rx < 1122) return 8 + (rx - 914) / 104;
-    if (rx >= 1138 && rx < 1386) return 10 + (rx - 1138) / 124;
-    if (rx >= 1402) return 5;
+    if (rx >= 414 && rx < 930) return (rx - 414) / 86;
+    if (rx >= 950 && rx < 1158) return 8 + (rx - 950) / 104;
+    if (rx >= 1174 && rx < 1422) return 10 + (rx - 1174) / 124;
+    if (rx >= 1438) return TB_DESK;
     return -1;
 }
 
@@ -1901,6 +1903,9 @@ static void app_icon(int i, int cx, int cy, int r) {
         break; }
     case 3:
         text_c(F_BIG, cx, cy + 12, ">_", 0x7CF29C, 256);
+        break;
+    case 5:
+        fill_rect(cx - 14, cy + 2, 6, 12, 0xFFFFFF, 250); fill_rect(cx - 4, cy - 8, 6, 22, 0xFFFFFF, 250); fill_rect(cx + 6, cy - 14, 6, 28, 0xFFFFFF, 250);
         break;
     default:
         disc(cx, cy, 12, 7, 0xFFFFFF, 0xFFFFFF, 250);
@@ -2016,7 +2021,7 @@ static void draw_taskbar(void) {
     /* apps */
     for (i = 0; i < NAPPS; i++) {
         tb_icon(i, &cx, &cy);
-        if (hov_tb == i) rrect(cx - 44, py + 6, 88, 84, 16, 0xFFFFFF, 28);
+        if (hov_tb == i) rrect(cx - 41, py + 6, 82, 84, 16, 0xFFFFFF, 28);
         app_icon(i, cx, cy, 26);
         if (show_names) text_c(F_UI, cx, py + 86, APPS[i], 0xFFFFFF, 235);
         if (open_app == i) rrect(cx - 10, py + 2, 20, 3, 1, ui_acc, 256);
@@ -2042,7 +2047,7 @@ static void draw_taskbar(void) {
     }
     /* desktop button */
     tb_desk(&cx, &cy);
-    if (hov_tb == 5) rrect(cx - 44, py + 6, 88, 84, 16, 0xFFFFFF, 28);
+    if (hov_tb == TB_DESK) rrect(cx - 44, py + 6, 88, 84, 16, 0xFFFFFF, 28);
     rrect(cx - 15, cy - 11, 30, 22, 5, ui_acc, 256);
     rrect(cx - 12, cy - 8, 24, 16, 3, 0x08161C, 256);
     text_c(F_UI, cx, py + 86, "Desktop", 0xFFFFFF, 235);
@@ -2065,7 +2070,7 @@ static void term_exec(void) {
     char out[96]; struct tm_ t; char a[16], ap[4];
     out[0] = 0; scat(out, "nexora> "); scat(out, tin); term_print(out);
     if (!tinn) { }
-    else if (streq(tin, "help")) { term_print("help clear ver time date cpu res lock"); term_print("echo <text>  notepad calc files settings exit"); }
+    else if (streq(tin, "help")) { term_print("help clear ver time date cpu res lock"); term_print("echo <text>  notepad calc files settings taskmgr exit"); }
     else if (streq(tin, "clear")) { tln = 0; }
     else if (streq(tin, "ver")) term_print("Nexora OS v1.0 (32-bit, BIOS legacy)");
     else if (streq(tin, "time")) { rtc_time(&t); time_str(&t, out, ap); scat(out, " "); scat(out, ap); term_print(out); }
@@ -2078,6 +2083,7 @@ static void term_exec(void) {
     else if (streq(tin, "calc")) launch(2);
     else if (streq(tin, "files")) launch(0);
     else if (streq(tin, "settings")) launch(4);
+    else if (streq(tin, "taskmgr") || streq(tin, "tasks")) launch(5);
     else if (streq(tin, "exit")) open_app = -1;
     else term_print("Unknown command. Type 'help'.");
     tinn = 0; tin[0] = 0;
@@ -2323,7 +2329,7 @@ static void ex_pick(const char *nm) { int i; for (i = 0; i < ex_n; i++) if (stre
 static void ex_go(int d) {
     if (d < 0) d = 0;
     if (d > ex_dep) d = ex_dep;
-    ex_dep = d; ex_dir = d ? ex_stk[d - 1] : FS_ROOT; ex_sel = -1; ex_top = 0; ex_msg = ""; ex_mode = 0; ex_load();
+    ex_dep = d; ex_dir = d > 0 ? ex_stk[d - 1] : FS_ROOT; ex_sel = -1; ex_top = 0; ex_msg = ""; ex_mode = 0; ex_load();
 }
 static int ex_open(int i) {                                             /* 1 = redraw, 2 = already redrawn */
     struct fs_ent_ *e; const char *err; int k;
@@ -3115,6 +3121,121 @@ static void settings_click(int rx, int ry) {
     }
     dyn_redraw();
 }
+/* ------------------------------------------------------------------ Task Manager */
+static void dyn_redraw_ex(int anim_app, int anim_menu);
+#define TM_N 60
+static u8 tm_cpu[TM_N];                             /* one load sample per second */
+static int tm_cnt, tm_now, tm_confirm = -1;
+static u32 tm_idle, tm_t0;
+static void tm_tick(void) {                         /* called every pass of the desktop loop */
+    u32 now = ms_now(), el = now - tm_t0;
+    if (el < 1000) return;
+    { int busy = 100 - (int)(tm_idle * 100 / el); if (busy < 0) busy = 0; if (busy > 100) busy = 100; tm_now = busy; tm_cpu[tm_cnt % TM_N] = (u8)busy; tm_cnt++; }
+    tm_idle = 0; tm_t0 = now;
+    if (open_app == 5 && !(mbtn & 1) && !drag) dyn_redraw();
+}
+static u32 tm_mem_bytes(int part) {                 /* what Nexora has set aside, from the real buffer sizes */
+    u32 sb = (u32)W * (u32)H * 4u;
+    switch (part) {
+    case 0: return 3u * sb;                                                        /* screen: back buffer, saved desktop, scratch */
+    case 1: return sb * ((bw_dune >= H ? 1u : 0u) + (bw_night >= H ? 1u : 0u) + (wp_choice >= 2 ? 1u : 0u));   /* wallpapers built so far */
+    case 2: return 9u * TW_ * TH_ * 4u;                                            /* wallpaper previews */
+    case 3: return 1700000u * 4u;                                                  /* animation pictures */
+    default: return 0x70000u;                                                      /* file system cache + Explorer / Notepad buffers */
+    }
+}
+static void tm_app_info(int i, const char **st, char *info, u32 *col, int *can_end) {
+    char n[12];
+    info[0] = 0; *can_end = 1; *col = 0x8E99A2; *st = "Not running";
+    if (open_app == i) { *st = "Running"; *col = 0x7CF29C; if (i == 5) scat(info, "This window"); }
+    switch (i) {
+    case 0:
+        if (open_app != 0 && ex_dep > 0) { *st = "Background"; *col = 0xAFC0C8; scat(info, "In folder "); scat(info, ex_nm[ex_dep - 1]); }
+        break;
+    case 1:
+        if (np_dirty) { *st = "Unsaved text"; *col = 0xF2B84B; u2s(n, (u32)nplen, 1); scat(info, n); scat(info, " characters not saved"); }
+        else if (open_app != 1 && (nplen || np_name[0])) { *st = "Background"; *col = 0xAFC0C8; scat(info, np_name[0] ? np_name : "Untitled"); }
+        break;
+    case 2:
+        if (open_app != 2 && (cval || cacc)) { *st = "Background"; *col = 0xAFC0C8; scat(info, "Holds a number"); }
+        break;
+    case 3:
+        if (open_app != 3 && tln > 2) { *st = "Background"; *col = 0xAFC0C8; u2s(n, (u32)tln, 1); scat(info, n); scat(info, " lines of history"); }
+        break;
+    }
+    if (*st[0] == 'N') *can_end = 0;
+}
+static void tm_end(int i) {
+    switch (i) {
+    case 0: ex_go(0); ex_mode = 0; break;
+    case 1: np_new(); np_mode = 0; break;
+    case 2: cacc = cval = 0; cop = 0; cnew = 1; cerr = 0; break;
+    case 3: tln = 0; term_init(); break;
+    case 4: set_edit = 0; break;
+    }
+}
+static int tm_click(int rx, int ry) {               /* 1 = redraw, 2 = already redrawn */
+    int i;
+    for (i = 0; i < NAPPS; i++) {
+        int y = 226 + i * 40;
+        if (inrect(rx, ry, AW - 126, y + 4, 100, 32)) {
+            const char *st; char info[48]; u32 col; int can;
+            tm_app_info(i, &st, info, &col, &can);
+            if (!can) { tm_confirm = -1; return 1; }
+            if (i == 1 && np_dirty && tm_confirm != 1) { tm_confirm = 1; return 1; }     /* unsaved text: ask once more */
+            tm_confirm = -1; tm_end(i);
+            if (open_app == i) { open_app = -1; dyn_redraw_ex(1, 0); return 2; }
+            return 1;
+        }
+    }
+    tm_confirm = -1;
+    return 1;
+}
+static void app_taskmgr(void) {
+    int cw = (AW - 32 - 24) / 3, x = ax + 16, y = ay + 56, i, k;
+    char b[64], n[12], f[24]; const char *acc; u32 acol; char hs[16];
+    u32 up = ms_now() / 1000u, tot = 0;
+    /* three cards: load, memory, uptime */
+    for (i = 0; i < 3; i++) rrect(x + i * (cw + 12), y, cw, 124, 14, 0xFFFFFF, 20);
+    draw_text(F_UI, x + 18, y + 30, "System load", 0xAFC0C8, 235);
+    u2s(n, (u32)tm_now, 1); b[0] = 0; scat(b, n); scat(b, "%");
+    draw_text(F_BIG, x + 18, y + 72, b, 0xFFFFFF, 250);
+    { int gx = x + 110, gy = y + 40, gw = cw - 128, gh = 62, bw = gw / TM_N; if (bw < 2) bw = 2;
+      fill_rect(gx, gy + gh, bw * TM_N, 1, 0xFFFFFF, 50);
+      for (k = 0; k < TM_N; k++) { int idx = tm_cnt - TM_N + k; if (idx >= 0) { int v = tm_cpu[idx % TM_N], bh = v * gh / 100; if (bh < 2) bh = 2; fill_rect(gx + k * bw, gy + gh - bh, bw - 1, bh, ui_acc, 230); } } }
+    for (i = 0; i < 5; i++) tot += tm_mem_bytes(i);
+    draw_text(F_UI, x + cw + 12 + 18, y + 30, "Memory in use", 0xAFC0C8, 235);
+    fmt_size(f, tot); draw_text(F_BIG, x + cw + 12 + 18, y + 72, f, 0xFFFFFF, 250);
+    draw_text(F_UI, x + cw + 12 + 18, y + 104, "set aside by Nexora", 0x8E99A2, 230);
+    draw_text(F_UI, x + 2 * (cw + 12) + 18, y + 30, "Uptime", 0xAFC0C8, 235);
+    b[0] = 0; if (up >= 3600) { u2s(n, up / 3600, 1); scat(b, n); scat(b, " h "); } u2s(n, (up / 60) % 60, 1); scat(b, n); scat(b, " min");
+    draw_text(F_BIG, x + 2 * (cw + 12) + 18, y + 72, b, 0xFFFFFF, 250);
+    hyper_sig(hs); acc_name(hs, &acc, &acol);
+    text_fit(F_UI, x + 2 * (cw + 12) + 18, y + 104, acc, cw - 32, acol, 245);
+    /* apps */
+    draw_text(F_UI, x + 4, ay + 206, "Apps", 0xFFFFFF, 245);
+    draw_text(F_UI, x + 250, ay + 206, "Status", 0x8E99A2, 235); draw_text(F_UI, x + 420, ay + 206, "Details", 0x8E99A2, 235);
+    for (i = 0; i < NAPPS; i++) {
+        int ry = ay + 226 + i * 40; const char *st; char info[48]; u32 col; int can;
+        tm_app_info(i, &st, info, &col, &can);
+        if (i & 1) rrect(x, ry, AW - 32, 36, 8, 0xFFFFFF, 6);
+        app_icon(i, x + 26, ry + 18, 14);
+        draw_text(F_UI, x + 54, ry + 25, APPN[i], 0xFFFFFF, 250);
+        draw_text(F_UI, x + 250, ry + 25, st, col, 245);
+        text_fit(F_UI, x + 420, ry + 25, info, 256, 0xAFC0C8, 235);
+        fs_btn(ax + AW - 126, ry + 4, 100, tm_confirm == i ? "Discard?" : "End task", can, can ? (tm_confirm == i ? 0xC8454D : 0) : 0);
+    }
+    /* details */
+    rrect(x, ay + 474, AW - 32, 112, 14, 0xFFFFFF, 14);
+    for (i = 0; i < 6; i++) {
+        static const char *const LB[5] = { "Screen buffers", "Wallpapers", "Wallpaper previews", "Animation pictures", "File system cache" };
+        int cx0 = x + 18 + (i % 2) * ((AW - 32) / 2), cy0 = ay + 502 + (i / 2) * 28;
+        if (i < 5) { fmt_size(f, tm_mem_bytes(i)); draw_text(F_UI, cx0, cy0, LB[i], 0xAFC0C8, 235); text_r(F_UI, cx0 + (AW - 32) / 2 - 50, cy0, f, 0xFFFFFF, 245); }
+        else if (fs_state == 1) { fmt_size(f, fs_free_bytes()); draw_text(F_UI, cx0, cy0, "Data disk free", 0xAFC0C8, 235); text_r(F_UI, cx0 + (AW - 32) / 2 - 50, cy0, f, 0x7CF29C, 245); }
+        else { draw_text(F_UI, cx0, cy0, "Data disk", 0xAFC0C8, 235); text_r(F_UI, cx0 + (AW - 32) / 2 - 50, cy0, "not found", 0x8E99A2, 245); }
+    }
+}
+
 static void draw_app(void) {
     static char wt[56]; const char *tt = APPN[open_app];
     if (open_app == 1) { wt[0] = 0; scat(wt, "Notepad - "); scat(wt, np_name[0] ? np_name : "Untitled"); if (np_dirty) scat(wt, " *"); tt = wt; }
@@ -3124,6 +3245,7 @@ static void draw_app(void) {
     case 1: app_notepad(); break;
     case 2: app_calc(); break;
     case 3: app_terminal(); break;
+    case 5: app_taskmgr(); break;
     default: app_settings(); break;
     }
 }
@@ -3328,7 +3450,7 @@ static void refresh_all(void) { build_desk(); memcpy(SCR, BACK, (unsigned)W * H 
 /* ---- actions ---- */
 static void launch(int i) {
     int first = open_app < 0;
-    aw_ = i == 4 ? 1000 : i < 2 ? 900 : 780; ah_ = i == 4 ? 680 : i < 2 ? 620 : 520;
+    aw_ = i == 4 ? 1000 : i < 2 ? 900 : i == 5 ? 860 : 780; ah_ = i == 4 ? 680 : i < 2 ? 620 : i == 5 ? 600 : 520;
     if (i == 0 && fs_state == 1) ex_load();
     if (first) { ax = (W - AW) / 2; ay = i == 4 ? 80 : 110; }
     if (ax + AW > W) ax = W - AW; if (ax < 0) ax = 0;
@@ -3354,6 +3476,8 @@ static void app_click(int rx, int ry) {
         if (ex_click(rx, ry) != 2) dyn_redraw();
     } else if (open_app == 1) {
         if (np_click(rx, ry) != 2) dyn_redraw();
+    } else if (open_app == 5) {
+        if (tm_click(rx, ry) != 2) dyn_redraw();
     }
 }
 static void desk_click(int px, int py) {
@@ -3363,7 +3487,7 @@ static void desk_click(int px, int py) {
         if (py < ay + 44) {
             if (px >= ax + AW - 40) { open_app = -1; dyn_redraw_ex(1, 0); }
             else if (px >= ax + AW - 72) { }
-            else if (px >= ax + AW - 104) { anim_dock = open_app < 5 ? open_app : -1; open_app = -1; dyn_redraw_ex(1, 0); }
+            else if (px >= ax + AW - 104) { anim_dock = open_app < NAPPS ? open_app : -1; open_app = -1; dyn_redraw_ex(1, 0); }
             else { drag = 1; dgx = px - ax; dgy = py - ay; }
         } else app_click(px - ax, py - ay);
         return;
@@ -3371,7 +3495,7 @@ static void desk_click(int px, int py) {
     i = tb_hit(px, py);
     if (i >= 0) {
         if (i < NAPPS) { if (open_app < 0) anim_dock = i; launch(i); }
-        else if (i == 5) { if (open_app >= 0 && open_app < 5) anim_dock = open_app; show_desktop(); }
+        else if (i == TB_DESK) { if (open_app >= 0 && open_app < NAPPS) anim_dock = open_app; show_desktop(); }
         else if (i == 6) { sfocus = 1; menu_open = 0; dyn_redraw(); }
         else if (i == 8) { show_w ^= 1; st_dirty = 1; refresh_all(); }
         else if (i == 9) { clock24 ^= 1; st_dirty = 1; refresh_all(); }
@@ -3498,7 +3622,7 @@ static void desktop_screen(void) {
     kb_shift = 0; kb_ext = 0; kb_ctrl = 0; cur_on = 0; mouse_reset();
     mx = W / 2; my = H / 2; cursor_draw();
     SNAP("desk0");
-    pf_last = ms_now(); last_input = pf_last;
+    pf_last = ms_now(); last_input = pf_last; tm_t0 = pf_last; tm_idle = 0; tm_confirm = -1;
     for (;;) {
         { u32 now = ms_now(), dt = now - pf_last; pf_last = now; if (dt > pf_max) pf_max = dt; }   /* longest loop = biggest stutter */
         mouse_drain();                                       /* take ALL waiting mouse bytes first */
@@ -3522,7 +3646,8 @@ static void desktop_screen(void) {
             lastm = t.m;
         }
         if (!pend && !(mbtn & 1) && ms_now() - last_input > 150) idle_build(2);
-        plat_wait(1);
+        { u32 t = ms_now(); plat_wait(1); tm_idle += ms_now() - t; }
+        tm_tick();
     }
 }
 
