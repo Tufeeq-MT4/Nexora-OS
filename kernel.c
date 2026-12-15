@@ -25,6 +25,7 @@ extern const u8 logo_bin[], font0_bin[], font1_bin[], font2_bin[];
 static int  W, H;
 static u32 *BACK, *WALL, *SCR, *WALL_D, *WALL_N;   /* WALL = wallpaper in use, _D desert, _N night city */
 static u32 gl_fill = 118, gl_edge = 54;            /* glass transparency (lower = more transparent) */
+static int snake_hi;                               /* best Snake score, kept in the settings sector */
 static int wp_choice;                              /* 0 night, 1 desert, 2.. photo wallpapers */
 static int nwp;                                    /* photo wallpapers found on the disk (walls.bin) */
 static u32 *WALL_P, *THUMBS, *AN;                       /* WALL_P = photo wallpaper, THUMBS = settings previews */
@@ -1123,7 +1124,7 @@ static int key_char(void) {
         int ext = kb_ext; kb_ext = 0;
         if (ext) {
             switch (sc) {
-                case 0x48: return 0x110; case 0x50: return 0x111; case 0x49: return 0x112; case 0x51: return 0x113; case 0x53: return 0x114;
+                case 0x48: return 0x110; case 0x50: return 0x111; case 0x49: return 0x112; case 0x51: return 0x113; case 0x53: return 0x114; case 0x4B: return 0x116; case 0x4D: return 0x117;
             }
             return 0;
         }
@@ -1168,7 +1169,7 @@ static void settings_save(void) {
     sb[10] = (u8)accent; sb[11] = (u8)anim_lvl; sb[12] = (u8)accel_on; sb[13] = (u8)show_names; sb[14] = (u8)autolock_lvl;
     for (i = 0; i < 23 && uname[i]; i++) sb[16 + i] = (u8)uname[i];
     for (i = 0; i < 23 && upass[i]; i++) sb[40 + i] = (u8)upass[i];
-    sb[64] = (u8)tz_idx; sb[65] = (u8)kb_rate; sb[66] = (u8)kb_delay; sb[67] = (u8)win_theme; sb[68] = (u8)win_glass; sb[69] = (u8)autooff_lvl; sb[70] = 0x5A;     /* 0x5A = the new fields are valid (older saves do not have it) */
+    sb[64] = (u8)tz_idx; sb[65] = (u8)kb_rate; sb[66] = (u8)kb_delay; sb[67] = (u8)win_theme; sb[68] = (u8)win_glass; sb[69] = (u8)autooff_lvl; sb[71] = (u8)snake_hi; sb[72] = (u8)(snake_hi >> 8); sb[70] = 0x5A;     /* 0x5A = the new fields are valid (older saves do not have it) */
     save_state = -1;
     if (ata_write(ST_LBA, sb) == 0 && ata_read(ST_LBA, 1, chk) == 0) {          /* read it back to be sure it really was written */
         for (i = 0; i < 128 && chk[i] == sb[i]; i++) { }
@@ -1191,6 +1192,7 @@ static void settings_load(void) {
     for (n = 0; n < 23 && sb[40 + n] >= 32 && sb[40 + n] < 127; n++) { }
     if (n >= 4) { for (i = 0; i < n; i++) upass[i] = (char)sb[40 + i]; upass[n] = 0; }
     if (sb[70] == 0x5A) {
+        snake_hi = sb[71] | (sb[72] << 8);
         if (sb[64] < 16) tz_idx = sb[64];
         if (sb[65] <= 3) kb_rate = sb[65];
         if (sb[66] <= 2) kb_delay = sb[66];
@@ -1323,7 +1325,7 @@ static int lc(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
 
 /* ---- NXFS memory + clock (the file system lives on the data disk) ---- */
 #ifdef HOST
-static u8 fs_ram_h[0x70000];
+static u8 fs_ram_h[0x200000];
 #define FS_PTR(o) (fs_ram_h + (o))
 #else
 #define FS_PTR(o) ((u8 *)(0x07000000u + (o)))
@@ -1836,15 +1838,16 @@ static void lock_screen(void) {
 /* ======================================================================
  *  SCENE 4 : DESKTOP  (top bar, widgets, windows, start menu, taskbar, apps)
  * ====================================================================== */
-#define NAPPS 6
+#define NAPPS 8
+#define NDOCK 6                          /* only the first 6 apps get a dock icon, all of them are in the Start menu */
 #define TB_DESK 12                      /* taskbar hit id of the Desktop button (0..NAPPS-1 are the apps) */
 static int aw_ = 780, ah_ = 520;                  /* window size of the app that is open (Settings is bigger) */
 #define AW aw_
 #define AH ah_
-static const char *APPN[NAPPS] = { "Explorer", "Notepad", "Calculator", "Terminal", "Settings", "Task Manager" };
-static const char *APPS[NAPPS] = { "Files", "Notepad", "Calc", "Terminal", "Settings", "Tasks" };
-static const u32 IC1[NAPPS] = { 0x4FA3FF, 0xFFC371, 0x7CF29C, 0x3A3F4A, 0xFF7AA8, 0x5CE1C6 };
-static const u32 IC2[NAPPS] = { 0x2B6BE0, 0xF08A24, 0x1FA2A0, 0x0E1014, 0x7A5CFF, 0x1E7F9C };
+static const char *APPN[NAPPS] = { "Explorer", "Notepad", "Calculator", "Terminal", "Settings", "Task Manager", "Paint", "Snake" };
+static const char *APPS[NAPPS] = { "Files", "Notepad", "Calc", "Terminal", "Settings", "Tasks", "Paint", "Snake" };
+static const u32 IC1[NAPPS] = { 0x4FA3FF, 0xFFC371, 0x7CF29C, 0x3A3F4A, 0xFF7AA8, 0x5CE1C6, 0xFF8A65, 0x81C784 };
+static const u32 IC2[NAPPS] = { 0x2B6BE0, 0xF08A24, 0x1FA2A0, 0x0E1014, 0x7A5CFF, 0x1E7F9C, 0xD84315, 0x2E7D32 };
 
 /* ---- desktop state ---- */
 static int open_app = -1, menu_open = 1, ax, ay, drag, dgx, dgy, hov_menu = -1, hov_tb = -1;
@@ -1903,6 +1906,12 @@ static void app_icon(int i, int cx, int cy, int r) {
         break; }
     case 3:
         text_c(F_BIG, cx, cy + 12, ">_", 0x7CF29C, 256);
+        break;
+    case 6:
+        rrect(cx + 1, cy - 14, 8, 17, 3, 0xFFFFFF, 250); disc(cx - 5, cy + 7, 7, 0, 0xFFD54F, 0xFFB300, 256);
+        break;
+    case 7:
+        rrect(cx - 13, cy + 3, 10, 10, 3, 0xFFFFFF, 250); rrect(cx - 4, cy - 3, 10, 10, 3, 0xFFFFFF, 250); rrect(cx + 4, cy - 12, 10, 10, 3, 0xFFFFFF, 250); fill_rect(cx + 10, cy - 9, 2, 2, 0x2E7D32, 256);
         break;
     case 5:
         fill_rect(cx - 14, cy + 2, 6, 12, 0xFFFFFF, 250); fill_rect(cx - 4, cy - 8, 6, 22, 0xFFFFFF, 250); fill_rect(cx + 6, cy - 14, 6, 28, 0xFFFFFF, 250);
@@ -2019,7 +2028,7 @@ static void draw_taskbar(void) {
     }
     if (sfocus && !sn) fill_rect(sx + 54, sy + 14, 2, 24, 0xFFFFFF, 230);
     /* apps */
-    for (i = 0; i < NAPPS; i++) {
+    for (i = 0; i < NDOCK; i++) {
         tb_icon(i, &cx, &cy);
         if (hov_tb == i) rrect(cx - 41, py + 6, 82, 84, 16, 0xFFFFFF, 28);
         app_icon(i, cx, cy, 26);
@@ -2066,6 +2075,9 @@ static void term_init(void) {
     term_print("Type 'help' to see the commands.");
 }
 static void launch(int i);
+static void pt_init(void);
+static void sn_new(void);
+static int pt_ready, sn_len, sn_state;
 static void term_exec(void) {
     char out[96]; struct tm_ t; char a[16], ap[4];
     out[0] = 0; scat(out, "nexora> "); scat(out, tin); term_print(out);
@@ -2135,6 +2147,8 @@ static const char CB[4][4] = { { '7', '8', '9', '/' }, { '4', '5', '6', '*' }, {
 static void dyn_redraw(void);
 static void fmt_mb(char *o, u32 bytes);
 static void ex_load(void);
+static const char *pt_load(u32 ino, const char *name, u32 dir);
+static int has_nxp(const char *n);
 
 static const char *fs_err(int r) {
     return r == FS_EEXIST ? "That name already exists" : r == FS_ENAME ? "Invalid name" : r == FS_ENOSPC ? "The disk is full"
@@ -2341,6 +2355,12 @@ static int ex_open(int i) {                                             /* 1 = r
         ex_nm[ex_dep][k] = 0;
         ex_stk[ex_dep] = e->ino; ex_dep++; ex_dir = e->ino; ex_sel = -1; ex_top = 0; ex_msg = ""; ex_load();
         return 1;
+    }
+    if (has_nxp(e->name)) {
+        err = pt_load(e->ino, e->name, ex_dir);
+        if (err) { ex_msg = err; return 1; }
+        launch(6);
+        return 2;
     }
     err = np_load(e->ino, e->name, ex_dir);
     if (err) { ex_msg = err; return 1; }
@@ -3121,6 +3141,297 @@ static void settings_click(int rx, int ry) {
     }
     dyn_redraw();
 }
+/* ------------------------------------------------------------------ Paint */
+#define PT_CW   848
+#define PT_CH   440
+#define PT_X    26
+#define PT_Y    134
+#define PT_C    ((u8 *)FS_PTR(0x80000))            /* canvas: one colour number (0..15) per pixel */
+#define PT_STK  ((u32 *)FS_PTR(0xE0000))           /* flood-fill stack */
+#define PT_STKN 8192
+#define PT_FILE ((u8 *)FS_PTR(0x100000))           /* picture file as saved (run-length packed), up to 1 MB */
+#define PT_FMAX 0x100000u
+static const u32 PT_PAL[16] = { 0x000000, 0xFFFFFF, 0x7F7F7F, 0xC3C3C3, 0xE53935, 0xFB8C00, 0xFDD835, 0x7CB342, 0x00897B, 0x00ACC1, 0x1E88E5, 0x3949AB, 0x8E24AA, 0xD81B60, 0x6D4C41, 0xF8BBD0 };
+static const int PT_R[3] = { 1, 3, 7 };
+static const char *PT_BL[9] = { "Pen", "Eraser", "Fill", "S", "M", "L", "Clear", "Save", "Open" };
+static const int   PT_BW[9] = { 64, 84, 64, 34, 34, 34, 80, 80, 80 };
+static int pt_tool, pt_col, pt_size = 1, pt_down, pt_lx, pt_ly, pt_dirty, pt_mode, pt_edn, pt_fresh, pt_warn;
+static u32 pt_ino, pt_dir = FS_ROOT;
+static char pt_name[28], pt_ed[32];
+static const char *pt_msg = "";
+
+static void pt_init(void) {
+    u32 d;
+    memset(PT_C, 1, PT_CW * PT_CH);
+    pt_ready = 1; pt_ino = 0; pt_name[0] = 0; pt_dirty = 0; pt_down = 0; pt_warn = 0; pt_msg = "";
+    d = fs_state == 1 ? fs_lookup(FS_ROOT, "Pictures", 0, 0) : 0;
+    pt_dir = d ? d : FS_ROOT;
+}
+static int has_nxp(const char *n) { int l = slen(n); return l > 4 && n[l - 4] == '.' && lc(n[l - 3]) == 'n' && lc(n[l - 2]) == 'x' && lc(n[l - 1]) == 'p'; }
+static void pt_stamp(int cx, int cy, int r, u8 idx) {          /* paints into the canvas AND into the picture of the screen */
+    int y, x; u32 col = PT_PAL[idx & 15];
+    for (y = cy - r; y <= cy + r; y++) {
+        if (y < 0 || y >= PT_CH) continue;
+        for (x = cx - r; x <= cx + r; x++) {
+            if (x < 0 || x >= PT_CW) continue;
+            if ((x - cx) * (x - cx) + (y - cy) * (y - cy) > r * r + r / 2) continue;
+            PT_C[y * PT_CW + x] = idx;
+            BACK[(u32)(ay + PT_Y + y) * (u32)W + (u32)(ax + PT_X + x)] = col;
+        }
+    }
+}
+static void pt_line(int x0, int y0, int x1, int y1) {
+    int dx = x1 - x0, dy = y1 - y0, adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy, n = adx > ady ? adx : ady, i, r = PT_R[pt_size];
+    int bx0 = (x0 < x1 ? x0 : x1) - r, by0 = (y0 < y1 ? y0 : y1) - r, bx1 = (x0 > x1 ? x0 : x1) + r, by1 = (y0 > y1 ? y0 : y1) + r;
+    u8 idx = pt_tool == 1 ? 1 : (u8)pt_col;
+    for (i = 0; i <= n; i++) pt_stamp(n ? x0 + dx * i / n : x0, n ? y0 + dy * i / n : y0, r, idx);
+    if (bx0 < 0) bx0 = 0; if (by0 < 0) by0 = 0; if (bx1 > PT_CW - 1) bx1 = PT_CW - 1; if (by1 > PT_CH - 1) by1 = PT_CH - 1;
+    if (bx1 >= bx0 && by1 >= by0) present(ax + PT_X + bx0, ay + PT_Y + by0, bx1 - bx0 + 1, by1 - by0 + 1);
+}
+static void pt_move(void) { int x = mx - (ax + PT_X), y = my - (ay + PT_Y); pt_line(pt_lx, pt_ly, x, y); pt_lx = x; pt_ly = y; }
+static void pt_fill(int sx, int sy, u8 nc) {                   /* paint bucket: fills the area of one colour, line by line */
+    u8 *c = PT_C; u32 *stk = PT_STK; int sp = 0; u8 oc = c[sy * PT_CW + sx];
+    if (oc == nc) return;
+    stk[sp++] = (u32)(sy * PT_CW + sx);
+    while (sp > 0) {
+        u32 p = stk[--sp]; int x = (int)(p % PT_CW), y = (int)(p / PT_CW), xl = x, xr = x, i, d;
+        if (c[p] != oc) continue;
+        while (xl > 0 && c[y * PT_CW + xl - 1] == oc) xl--;
+        while (xr < PT_CW - 1 && c[y * PT_CW + xr + 1] == oc) xr++;
+        for (i = xl; i <= xr; i++) c[y * PT_CW + i] = nc;
+        for (d = -1; d <= 1; d += 2) {
+            int yy = y + d, in = 0;
+            if (yy < 0 || yy >= PT_CH) continue;
+            for (i = xl; i <= xr; i++) {
+                if (c[yy * PT_CW + i] == oc) { if (!in) { if (sp < PT_STKN) stk[sp++] = (u32)(yy * PT_CW + i); in = 1; } }
+                else in = 0;
+            }
+        }
+    }
+}
+static u32 pt_encode(void) {                                   /* "NXP1", width, height, then (count, colour) pairs */
+    u8 *o = PT_FILE; u32 n = 8, i = 0, total = PT_CW * PT_CH;
+    o[0] = 'N'; o[1] = 'X'; o[2] = 'P'; o[3] = '1'; o[4] = PT_CW & 255; o[5] = PT_CW >> 8; o[6] = PT_CH & 255; o[7] = PT_CH >> 8;
+    while (i < total) { u8 v = PT_C[i]; u32 run = 1; while (i + run < total && PT_C[i + run] == v && run < 255) run++; o[n++] = (u8)run; o[n++] = v; i += run; }
+    return n;
+}
+static const char *pt_decode(u32 len) {                        /* 0 = ok, else why not */
+    u8 *f = PT_FILE; u32 i = 8, pos = 0, total = PT_CW * PT_CH;
+    if (len < 10 || f[0] != 'N' || f[1] != 'X' || f[2] != 'P' || f[3] != '1') return "Not a Nexora picture";
+    if ((f[4] | (f[5] << 8)) != PT_CW || (f[6] | (f[7] << 8)) != PT_CH) return "Picture has a different size";
+    while (i + 1 < len) {
+        u32 run = f[i], v = f[i + 1]; i += 2;
+        if (!run || v > 15 || pos + run > total) return "Picture file is damaged";
+        memset(PT_C + pos, (int)v, run); pos += run;
+    }
+    return pos == total ? 0 : "Picture file is damaged";
+}
+static const char *pt_load(u32 ino, const char *name, u32 dir) {
+    int n, i; const char *e;
+    if (pt_dirty) return "Paint has unsaved changes. Save them first";
+    if (fs_in[ino].size > PT_FMAX) return "File is too big";
+    n = fs_read(ino, PT_FILE, PT_FMAX);
+    if (n < 0) return "Disk error";
+    if (!pt_ready) pt_init();
+    e = pt_decode((u32)n);
+    if (e) { memset(PT_C, 1, PT_CW * PT_CH); pt_ino = 0; return e; }
+    pt_ino = ino; pt_dir = dir; pt_dirty = 0; pt_warn = 0; pt_msg = "";
+    for (i = 0; i < 27 && name[i]; i++) pt_name[i] = name[i];
+    pt_name[i] = 0;
+    return 0;
+}
+static void pt_commit(void) {
+    int r, l; u32 ino;
+    pt_ed[pt_edn] = 0;
+    if (!has_nxp(pt_ed)) { if (pt_edn > 22) { pt_msg = "Name is too long"; return; } scat(pt_ed, ".nxp"); }
+    r = fs_create(pt_dir, pt_ed, FS_FILE);
+    if (r == FS_EEXIST) {
+        ino = fs_lookup(pt_dir, pt_ed, 0, 0);
+        if (!ino || fs_in[ino].type != FS_FILE) { pt_msg = "A folder already has that name"; return; }
+        r = (int)ino;
+    } else if (r < 0) { pt_msg = fs_err(r); return; }
+    ino = (u32)r;
+    l = fs_write_file(ino, PT_FILE, (u32)0);                    /* placeholder so the encode below sees a fresh file */
+    { u32 n = pt_encode(); l = fs_write_file(ino, PT_FILE, n); }
+    if (l < 0) { pt_msg = fs_err(l); return; }
+    pt_ino = ino; pt_dirty = 0; pt_mode = 0; pt_warn = 0; pt_msg = "Saved";
+    { int i; for (i = 0; i < 27 && pt_ed[i]; i++) pt_name[i] = pt_ed[i]; pt_name[i] = 0; }
+    ex_load();
+}
+static void pt_save(int as) {
+    if (fs_state != 1) { pt_msg = "No data disk"; return; }
+    pt_warn = 0;
+    if (!as && pt_ino && fs_lookup(pt_dir, pt_name, 0, 0) == pt_ino) {
+        u32 n = pt_encode(); int r = fs_write_file(pt_ino, PT_FILE, n);
+        if (r < 0) pt_msg = fs_err(r); else { pt_dirty = 0; pt_msg = "Saved"; ex_load(); }
+        return;
+    }
+    pt_mode = 1; pt_ed[0] = 0; scat(pt_ed, pt_name[0] ? pt_name : "Drawing.nxp"); pt_edn = slen(pt_ed); pt_msg = ""; pt_fresh = 1;
+}
+static void pt_edit_key(int c) {
+    if (c == 27) { pt_mode = 0; pt_msg = ""; }
+    else if (c == 10) pt_commit();
+    else if (c == 8) { pt_fresh = 0; if (pt_edn) pt_ed[--pt_edn] = 0; }
+    else if (c >= 32 && c < 127) { if (pt_fresh) { pt_edn = 0; pt_ed[0] = 0; } if (pt_edn < 27) { pt_ed[pt_edn++] = (char)c; pt_ed[pt_edn] = 0; } pt_fresh = 0; }
+}
+static int pt_key(int c) {                                       /* 0 nothing, 1 redraw */
+    if (c == CTRL('s')) { pt_save(0); return 1; }
+    if (c == 'p') { pt_tool = 0; return 1; }
+    if (c == 'e') { pt_tool = 1; return 1; }
+    if (c == 'f') { pt_tool = 2; return 1; }
+    if (c == '[' && pt_size > 0) { pt_size--; return 1; }
+    if (c == ']' && pt_size < 2) { pt_size++; return 1; }
+    return 0;
+}
+static int pt_click(int rx, int ry) {                            /* 1 = redraw, 2 = nothing more to do */
+    int i, bx = 16;
+    if (pt_mode) {
+        if (ry >= 52 && ry < 86) { if (inrect(rx, ry, AW - 196, 52, 80, 34)) pt_commit(); else if (inrect(rx, ry, AW - 108, 52, 90, 34)) { pt_mode = 0; pt_msg = ""; } }
+        return 1;
+    }
+    if (ry >= 52 && ry < 86) {
+        for (i = 0; i < 9; i++) {
+            if (rx >= bx && rx < bx + PT_BW[i]) {
+                if (i < 3) pt_tool = i; else if (i < 6) pt_size = i - 3;
+                else if (i == 6) { if (pt_dirty && !pt_warn) { pt_warn = 1; pt_msg = "Unsaved drawing. Click Clear again to erase it"; } else { pt_init(); } }
+                else if (i == 7) pt_save(0);
+                else { launch(0); return 2; }
+                break;
+            }
+            bx += PT_BW[i] + 8;
+        }
+        return 1;
+    }
+    if (ry >= 96 && ry < 128) { i = (rx - 16) / 36; if (i >= 0 && i < 16 && (rx - 16) % 36 < 30) { pt_col = i; if (pt_tool == 1) pt_tool = 0; } return 1; }
+    if (inrect(rx, ry, PT_X, PT_Y, PT_CW, PT_CH)) {
+        int x = rx - PT_X, y = ry - PT_Y;
+        pt_warn = 0; pt_msg = "";
+        if (pt_tool == 2) { pt_fill(x, y, (u8)pt_col); pt_dirty = 1; return 1; }
+        if (!pt_dirty) { pt_dirty = 1; dyn_redraw(); }
+        pt_down = 1; pt_lx = x; pt_ly = y; pt_line(x, y, x, y); cursor_draw();
+        return 2;
+    }
+    return 1;
+}
+static void app_paint(void) {
+    int x = ax + 16, i, bx = x, yy; char st[40];
+    if (!pt_ready) pt_init();
+    if (pt_mode) {
+        int k;
+        rrect(x, ay + 52, AW - 32, 34, 8, ui_acc, 40);
+        draw_text(F_UI, x + 14, ay + 76, "Save as:", 0xDDE6EA, 245);
+        rrect(x + 110, ay + 55, AW - 32 - 110 - 196, 28, 6, 0x04080B, 230);
+        k = draw_text(F_UI, x + 120, ay + 76, pt_ed, 0xFFFFFF, 250);
+        fill_rect(k + 1, ay + 59, 2, 20, ui_acc, 256);
+        fs_btn(ax + AW - 196, ay + 52, 80, "Save", 1, 0);
+        fs_btn(ax + AW - 108, ay + 52, 90, "Cancel", 1, 0);
+    } else {
+        for (i = 0; i < 9; i++) {
+            int sel = i < 3 ? pt_tool == i : i < 6 ? pt_size == i - 3 : 0;
+            fs_btn(bx, ay + 52, PT_BW[i], PT_BL[i], i != 7 || fs_state == 1, sel ? ui_acc : 0);
+            bx += PT_BW[i] + 8;
+        }
+        st[0] = 0; scat(st, pt_name[0] ? pt_name : "Untitled"); if (pt_dirty) scat(st, " *");
+        text_r(F_UI, x + AW - 32, ay + 76, st, 0xAFC0C8, 240);
+    }
+    for (i = 0; i < 16; i++) {
+        int sx = x + i * 36, sy = ay + 96;
+        if (i == pt_col && pt_tool != 1) rrect(sx - 3, sy - 3, 36, 36, 10, 0xFFFFFF, 220);
+        rrect(sx, sy, 30, 30, 8, PT_PAL[i], 256);
+    }
+    rrect(ax + PT_X - 3, ay + PT_Y - 3, PT_CW + 6, PT_CH + 6, 6, 0xFFFFFF, 40);
+    for (yy = 0; yy < PT_CH; yy++) {
+        u32 *d = BACK + (u32)(ay + PT_Y + yy) * (u32)W + (u32)(ax + PT_X); const u8 *s = PT_C + yy * PT_CW;
+        for (i = 0; i < PT_CW; i++) d[i] = PT_PAL[s[i] & 15];
+    }
+    if (pt_msg[0]) text_r(F_UI, x + AW - 32, ay + AH - 14, pt_msg, 0xF2B84B, 245);
+    else text_r(F_UI, x + AW - 32, ay + AH - 14, "P pen  E eraser  F fill  [ ] size  Ctrl+S save", 0x6C7A84, 220);
+}
+
+/* ------------------------------------------------------------------ Snake */
+#define SN_W    30
+#define SN_H    18
+#define SN_CELL 24
+static u8 sn_x[SN_W * SN_H], sn_y[SN_W * SN_H];
+static int sn_dir, sn_q[2], sn_nq, sn_fx, sn_fy, sn_score;
+static u32 sn_t, sn_seed = 2463534242u;
+static u32 sn_rand(void) { sn_seed ^= sn_seed << 13; sn_seed ^= sn_seed >> 17; sn_seed ^= sn_seed << 5; return sn_seed; }
+static int sn_on(int x, int y) { int i; for (i = 0; i < sn_len; i++) if (sn_x[i] == x && sn_y[i] == y) return 1; return 0; }
+static void sn_food(void) {
+    int t, x, y;
+    for (t = 0; t < 300; t++) { x = (int)(sn_rand() % SN_W); y = (int)(sn_rand() % SN_H); if (!sn_on(x, y)) { sn_fx = x; sn_fy = y; return; } }
+    for (y = 0; y < SN_H; y++) for (x = 0; x < SN_W; x++) if (!sn_on(x, y)) { sn_fx = x; sn_fy = y; return; }
+}
+static void sn_new(void) {
+    int i;
+    sn_len = 3; for (i = 0; i < 3; i++) { sn_x[i] = (u8)(SN_W / 2 - i); sn_y[i] = (u8)(SN_H / 2); }
+    sn_dir = 1; sn_nq = 0; sn_score = 0; sn_state = 0; sn_seed ^= ms_now() * 2654435761u; if (!sn_seed) sn_seed = 1;
+    sn_food();
+}
+static u32 sn_delay(void) { int d = 150 - sn_score * 3; return (u32)(d < 70 ? 70 : d); }
+static void sn_step(void) {
+    static const int DX[4] = { 0, 1, 0, -1 }, DY[4] = { -1, 0, 1, 0 };
+    int nx, ny, i, eat;
+    if (sn_nq) { sn_dir = sn_q[0]; sn_q[0] = sn_q[1]; sn_nq--; }
+    nx = sn_x[0] + DX[sn_dir]; ny = sn_y[0] + DY[sn_dir];
+    if (nx < 0 || nx >= SN_W || ny < 0 || ny >= SN_H) { sn_state = 3; return; }
+    eat = nx == sn_fx && ny == sn_fy;
+    for (i = 0; i < sn_len - (eat ? 0 : 1); i++) if (sn_x[i] == nx && sn_y[i] == ny) { sn_state = 3; return; }
+    if (eat && sn_len < SN_W * SN_H) sn_len++;
+    for (i = sn_len - 1; i > 0; i--) { sn_x[i] = sn_x[i - 1]; sn_y[i] = sn_y[i - 1]; }
+    sn_x[0] = (u8)nx; sn_y[0] = (u8)ny;
+    if (eat) {
+        sn_score++;
+        if (sn_score > snake_hi) { snake_hi = sn_score; st_dirty = 1; }
+        if (sn_len >= SN_W * SN_H) { sn_state = 3; return; }
+        sn_food();
+    }
+}
+static void sn_turn(int d) {
+    int last = sn_nq ? sn_q[sn_nq - 1] : sn_dir;
+    if (d == last || d == ((last + 2) & 3)) return;
+    if (sn_nq < 2) sn_q[sn_nq++] = d;
+}
+static void sn_start(void) { if (sn_state == 3) sn_new(); sn_state = 1; sn_t = ms_now() + sn_delay(); }
+static int sn_key(int c) {                                       /* 0 nothing, 1 redraw */
+    if (c == 0x110 || c == 'w') { sn_turn(0); return 0; }
+    if (c == 0x117 || c == 'd') { sn_turn(1); return 0; }
+    if (c == 0x111 || c == 's') { sn_turn(2); return 0; }
+    if (c == 0x116 || c == 'a') { sn_turn(3); return 0; }
+    if (c == ' ' || c == 10 || c == 'p') {
+        if (sn_state == 1) sn_state = 2; else sn_start();
+        return 1;
+    }
+    return 0;
+}
+static void app_snake(void) {
+    int bx = ax + (AW - SN_W * SN_CELL) / 2, by = ay + 96, i; char b[40], n[12];
+    b[0] = 0; scat(b, "Score "); u2s(n, (u32)sn_score, 1); scat(b, n);
+    draw_text(F_BIG, ax + 30, ay + 82, b, 0xFFFFFF, 250);
+    b[0] = 0; scat(b, "Best "); u2s(n, (u32)snake_hi, 1); scat(b, n);
+    text_r(F_BIG, ax + AW - 30, ay + 82, b, 0xF2B84B, 245);
+    rrect(bx - 4, by - 4, SN_W * SN_CELL + 8, SN_H * SN_CELL + 8, 12, 0xFFFFFF, 30);
+    rrect(bx, by, SN_W * SN_CELL, SN_H * SN_CELL, 8, 0x070C10, 240);
+    disc(bx + sn_fx * SN_CELL + SN_CELL / 2, by + sn_fy * SN_CELL + SN_CELL / 2, 9, 0, 0xFF6B6B, 0xC62828, 256);
+    for (i = sn_len - 1; i >= 0; i--) {
+        int cx = bx + sn_x[i] * SN_CELL + 2, cy = by + sn_y[i] * SN_CELL + 2;
+        if (i == 0) rrect(cx, cy, SN_CELL - 4, SN_CELL - 4, 8, 0x9DF7B5, 256);
+        else rrect(cx, cy, SN_CELL - 4, SN_CELL - 4, 7, mix(0x3FBF73, 0x1E8A4C, (u32)(i * 256 / sn_len)), 256);
+    }
+    if (sn_state != 1) {
+        rrect(bx + 140, by + 150, SN_W * SN_CELL - 280, 130, 16, 0x000000, 190);
+        if (sn_state == 3) {
+            text_c(F_BIG, bx + SN_W * SN_CELL / 2, by + 196, "Game over", 0xFFFFFF, 250);
+            b[0] = 0; scat(b, "Score "); u2s(n, (u32)sn_score, 1); scat(b, n); text_c(F_UI, bx + SN_W * SN_CELL / 2, by + 232, b, 0xF2B84B, 245);
+            text_c(F_UI, bx + SN_W * SN_CELL / 2, by + 262, "Press Space to play again", 0xAFC0C8, 240);
+        } else {
+            text_c(F_BIG, bx + SN_W * SN_CELL / 2, by + 206, sn_state == 2 ? "Paused" : "Snake", 0xFFFFFF, 250);
+            text_c(F_UI, bx + SN_W * SN_CELL / 2, by + 250, "Press Space to start", 0xAFC0C8, 240);
+        }
+    }
+    text_c(F_UI, ax + AW / 2, ay + AH - 14, "Arrow keys or W A S D to steer     Space = pause", 0x6C7A84, 225);
+}
+
 /* ------------------------------------------------------------------ Task Manager */
 static void dyn_redraw_ex(int anim_app, int anim_menu);
 #define TM_N 60
@@ -3159,6 +3470,13 @@ static void tm_app_info(int i, const char **st, char *info, u32 *col, int *can_e
     case 2:
         if (open_app != 2 && (cval || cacc)) { *st = "Background"; *col = 0xAFC0C8; scat(info, "Holds a number"); }
         break;
+    case 6:
+        if (pt_dirty) { *st = "Unsaved drawing"; *col = 0xF2B84B; scat(info, pt_name[0] ? pt_name : "Untitled"); }
+        else if (open_app != 6 && pt_ready && pt_ino) { *st = "Background"; *col = 0xAFC0C8; scat(info, pt_name); }
+        break;
+    case 7:
+        if (open_app != 7 && sn_len && (sn_state == 1 || sn_state == 2)) { *st = "Paused game"; *col = 0xAFC0C8; u2s(n, (u32)sn_score, 1); scat(info, "Score "); scat(info, n); }
+        break;
     case 3:
         if (open_app != 3 && tln > 2) { *st = "Background"; *col = 0xAFC0C8; u2s(n, (u32)tln, 1); scat(info, n); scat(info, " lines of history"); }
         break;
@@ -3172,17 +3490,19 @@ static void tm_end(int i) {
     case 2: cacc = cval = 0; cop = 0; cnew = 1; cerr = 0; break;
     case 3: tln = 0; term_init(); break;
     case 4: set_edit = 0; break;
+    case 6: pt_init(); pt_mode = 0; break;
+    case 7: sn_new(); break;
     }
 }
 static int tm_click(int rx, int ry) {               /* 1 = redraw, 2 = already redrawn */
     int i;
     for (i = 0; i < NAPPS; i++) {
-        int y = 226 + i * 40;
-        if (inrect(rx, ry, AW - 126, y + 4, 100, 32)) {
+        int y = 226 + i * 36;
+        if (inrect(rx, ry, AW - 126, y, 100, 36)) {
             const char *st; char info[48]; u32 col; int can;
             tm_app_info(i, &st, info, &col, &can);
             if (!can) { tm_confirm = -1; return 1; }
-            if (i == 1 && np_dirty && tm_confirm != 1) { tm_confirm = 1; return 1; }     /* unsaved text: ask once more */
+            if (((i == 1 && np_dirty) || (i == 6 && pt_dirty)) && tm_confirm != i) { tm_confirm = i; return 1; }     /* unsaved work: ask once more */
             tm_confirm = -1; tm_end(i);
             if (open_app == i) { open_app = -1; dyn_redraw_ex(1, 0); return 2; }
             return 1;
@@ -3216,20 +3536,20 @@ static void app_taskmgr(void) {
     draw_text(F_UI, x + 4, ay + 206, "Apps", 0xFFFFFF, 245);
     draw_text(F_UI, x + 250, ay + 206, "Status", 0x8E99A2, 235); draw_text(F_UI, x + 420, ay + 206, "Details", 0x8E99A2, 235);
     for (i = 0; i < NAPPS; i++) {
-        int ry = ay + 226 + i * 40; const char *st; char info[48]; u32 col; int can;
+        int ry = ay + 226 + i * 36; const char *st; char info[48]; u32 col; int can;
         tm_app_info(i, &st, info, &col, &can);
-        if (i & 1) rrect(x, ry, AW - 32, 36, 8, 0xFFFFFF, 6);
-        app_icon(i, x + 26, ry + 18, 14);
-        draw_text(F_UI, x + 54, ry + 25, APPN[i], 0xFFFFFF, 250);
-        draw_text(F_UI, x + 250, ry + 25, st, col, 245);
-        text_fit(F_UI, x + 420, ry + 25, info, 256, 0xAFC0C8, 235);
-        fs_btn(ax + AW - 126, ry + 4, 100, tm_confirm == i ? "Discard?" : "End task", can, can ? (tm_confirm == i ? 0xC8454D : 0) : 0);
+        if (i & 1) rrect(x, ry, AW - 32, 34, 8, 0xFFFFFF, 6);
+        app_icon(i, x + 26, ry + 17, 13);
+        draw_text(F_UI, x + 54, ry + 24, APPN[i], 0xFFFFFF, 250);
+        draw_text(F_UI, x + 250, ry + 24, st, col, 245);
+        text_fit(F_UI, x + 420, ry + 24, info, 256, 0xAFC0C8, 235);
+        fs_btn(ax + AW - 126, ry, 100, tm_confirm == i ? "Discard?" : "End task", can, can ? (tm_confirm == i ? 0xC8454D : 0) : 0);
     }
     /* details */
-    rrect(x, ay + 474, AW - 32, 112, 14, 0xFFFFFF, 14);
+    rrect(x, ay + 524, AW - 32, 100, 14, 0xFFFFFF, 14);
     for (i = 0; i < 6; i++) {
         static const char *const LB[5] = { "Screen buffers", "Wallpapers", "Wallpaper previews", "Animation pictures", "File system cache" };
-        int cx0 = x + 18 + (i % 2) * ((AW - 32) / 2), cy0 = ay + 502 + (i / 2) * 28;
+        int cx0 = x + 18 + (i % 2) * ((AW - 32) / 2), cy0 = ay + 550 + (i / 2) * 28;
         if (i < 5) { fmt_size(f, tm_mem_bytes(i)); draw_text(F_UI, cx0, cy0, LB[i], 0xAFC0C8, 235); text_r(F_UI, cx0 + (AW - 32) / 2 - 50, cy0, f, 0xFFFFFF, 245); }
         else if (fs_state == 1) { fmt_size(f, fs_free_bytes()); draw_text(F_UI, cx0, cy0, "Data disk free", 0xAFC0C8, 235); text_r(F_UI, cx0 + (AW - 32) / 2 - 50, cy0, f, 0x7CF29C, 245); }
         else { draw_text(F_UI, cx0, cy0, "Data disk", 0xAFC0C8, 235); text_r(F_UI, cx0 + (AW - 32) / 2 - 50, cy0, "not found", 0x8E99A2, 245); }
@@ -3246,6 +3566,8 @@ static void draw_app(void) {
     case 2: app_calc(); break;
     case 3: app_terminal(); break;
     case 5: app_taskmgr(); break;
+    case 6: app_paint(); break;
+    case 7: app_snake(); break;
     default: app_settings(); break;
     }
 }
@@ -3450,7 +3772,9 @@ static void refresh_all(void) { build_desk(); memcpy(SCR, BACK, (unsigned)W * H 
 /* ---- actions ---- */
 static void launch(int i) {
     int first = open_app < 0;
-    aw_ = i == 4 ? 1000 : i < 2 ? 900 : i == 5 ? 860 : 780; ah_ = i == 4 ? 680 : i < 2 ? 620 : i == 5 ? 600 : 520;
+    aw_ = i == 4 ? 1000 : (i < 2 || i == 6) ? 900 : i == 5 ? 860 : 780; ah_ = i == 4 ? 680 : (i < 2 || i == 6) ? 620 : i == 5 ? 640 : i == 7 ? 560 : 520;
+    if (i == 6 && !pt_ready) pt_init();
+    if (i == 7) { if (!sn_len) sn_new(); if (sn_state == 1) sn_state = 2; }
     if (i == 0 && fs_state == 1) ex_load();
     if (first) { ax = (W - AW) / 2; ay = i == 4 ? 80 : 110; }
     if (ax + AW > W) ax = W - AW; if (ax < 0) ax = 0;
@@ -3478,6 +3802,8 @@ static void app_click(int rx, int ry) {
         if (np_click(rx, ry) != 2) dyn_redraw();
     } else if (open_app == 5) {
         if (tm_click(rx, ry) != 2) dyn_redraw();
+    } else if (open_app == 6) {
+        if (pt_click(rx, ry) != 2) dyn_redraw();
     }
 }
 static void desk_click(int px, int py) {
@@ -3538,6 +3864,7 @@ static void on_move(void) {
         }
         if (nc != hov_calc) { hov_calc = nc; if (open_app == 2) parts |= 8; }
     }
+    if (pt_down && open_app == 6 && (mbtn & 1)) pt_move();
     if (parts) { pend = 1; pend_parts |= parts; }
 }
 /* ---- F3: performance overlay (frame times + accelerator) ---- */
@@ -3571,6 +3898,7 @@ static int desk_key(int c) {
         dyn_redraw(); return 0;
     }
     if (open_app == 0 && ex_mode) { ex_edit_key(c); dyn_redraw(); return 0; }
+    if (open_app == 6 && pt_mode) { pt_edit_key(c); dyn_redraw(); return 0; }
     if (open_app == 1 && np_mode) { np_edit_key(c); dyn_redraw(); return 0; }
     if (c == 27) {
         { int aa = 0, am = 0;
@@ -3588,6 +3916,8 @@ static int desk_key(int c) {
     }
     if (open_app == 0) { int r = ex_key(c); if (r == 1) dyn_redraw(); return 0; }
     if (open_app == 1) { int r = np_key(c); if (r == 1) dyn_redraw(); return 0; }
+    if (open_app == 6) { if (pt_key(c)) dyn_redraw(); return 0; }
+    if (open_app == 7) { if (sn_key(c)) dyn_redraw(); return 0; }
     if (open_app == 3) {
         if (c == 10) term_exec();
         else if (c == 8) { if (tinn) tin[--tinn] = 0; }
@@ -3632,6 +3962,8 @@ static void desktop_screen(void) {
         }
         if (want_lock) { want_lock = 0; return; }
         if (drag && !(mbtn & 1)) drag = 0;
+        if (pt_down && !(mbtn & 1)) pt_down = 0;
+        if (open_app == 7 && sn_state == 1 && ms_now() >= sn_t) { sn_step(); sn_t = ms_now() + sn_delay(); dyn_redraw(); }
         if (mx != cur_x || my != cur_y) { on_move(); cursor_update(); pf_mv++; last_input = ms_now(); }
         if (mclick) { mclick = 0; last_input = ms_now(); desk_click(mx, my); SNAP("click"); }
         if (autolock_lvl && ms_now() - last_input > (u32)ALK[autolock_lvl] * 60000u) return;      /* idle -> lock */
